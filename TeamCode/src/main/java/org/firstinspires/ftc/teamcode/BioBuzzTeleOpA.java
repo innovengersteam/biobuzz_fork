@@ -329,8 +329,14 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     outtakeOn = !outtakeOn;
                 }
 
-                // INTAKE-OUTTAKE INTERLOCK
-                // Intake must remain OFF whenever outtake is ON.
+                // INTAKE-OUTTAKE INTERLOCK (Intake is OFF while Outtake is ON)
+                // Interlocked Outtake and Intake motors:
+                // 1. Outtake is OFF, Intake can be toggled normally
+                // 2. Intake is ON and outtake is turned ON, Intake automatically turns OFF
+                // 3. Outtake is ON and left trigger is pressed, Intake remains OFF
+                // 4. Outtake is turned OFF, Intake remains OFF until manually triggered
+                // 5. Both triggers are pressed simultaneously to start both motors, Outtake takes priority
+                // 6. Outtake is accelerating to target RPM, Intake remains OFF
                 // Clear the intake state to prevent automatic restart.
                 if (outtakeOn) {
                     intakeOn = false;
