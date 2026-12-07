@@ -38,6 +38,10 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     // Servo Port 1 = transfer
     private CRServo transfer;
 
+    // Intake servos: use the configured hardware names on RobotA.
+    private CRServo leftIntakeServo;
+    private CRServo rightIntakeServo;
+
     // CONTROL HUB LED
     // Servo Port 2 = intakeLED (goBILDA RGB indicator, blue)
     private Servo intakeLED;
@@ -57,7 +61,11 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
     private static final double DRIVE_SPEED = 0.75;
     private static final double INTAKE_POWER = 1.0;
+    private static final double INTAKE_SERVO_POWER = 1.0;
     private static final double TRANSFER_POWER = -0.10;
+    // Reverse jog: calibrate duration on the actual robot for 90 degrees.
+    private static final double TRANSFER_REVERSE_POWER = -TRANSFER_POWER;
+    private static final double TRANSFER_REVERSE_SECONDS = 0.25;
     // AXON MAX MK2 PWM endpoints in microseconds.
     // Transfer servo must be programmed in CR mode with
     // a neutral (stop) pulse of 1500 us.
@@ -76,7 +84,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     private static final double LED_BLUE = 0.611;
     private static final double LED_OFF = 0.0;
 
-    private static final double START_RPM = 2650.0;
+    private static final double START_RPM = 2700.0;
     private static final double RPM_STEP = 50.0;
     private static final double MAX_RPM = 6000.0;
 
@@ -109,6 +117,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     private boolean outtakeOn = false;
 
     // Previous inputs for one action per press
+    private boolean lastX = false;
+    private double reverseUntil = 0.0;
     private boolean lastLeftTrigger = false;
     private boolean lastLeftBumper = false;
     private boolean lastRightTrigger = false;
@@ -131,6 +141,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         outtake = hardwareMap.get(DcMotorEx.class, "outtake");
 
         transfer = hardwareMap.get(CRServo.class, "transfer");
+        leftIntakeServo = hardwareMap.get(CRServo.class, "leftIntakeServo");
+        rightIntakeServo = hardwareMap.get(CRServo.class, "rightIntakeServo");
         // PWM-controlled goBILDA RGB indicators, configured as Servo.
         intakeLED = hardwareMap.get(Servo.class, "intakeLED");
         outtakeLED = hardwareMap.get(Servo.class, "outtakeLED");
@@ -166,6 +178,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // Initialize the AXON transfer servo with its full PWM range.
         // Keep the original software directions.
         configureAxonServo(transfer, TRANSFER_DIRECTION);
+        // Match the opposing intake servo directions from the original robot.
+        configureAxonServo(leftIntakeServo, DcMotorSimple.Direction.FORWARD);
+        configureAxonServo(rightIntakeServo, DcMotorSimple.Direction.REVERSE);
 
         outtake.setDirection(OUTTAKE_DIRECTION);
 
@@ -219,8 +234,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         telemetry.addLine("AXON MAX MK2: CR mode, 500-2500 us PWM");
         telemetry.addLine("Left stick = Drive / Strafe");
         telemetry.addLine("Right stick X = Turn");
-        telemetry.addLine("LT = Toggle intake");
+        telemetry.addLine("LT = Toggle intake motor and both intake servos");
         telemetry.addLine("LB = Request / cancel transfer");
+        telemetry.addLine("X = Reverse transfer approximately 90 degrees");
         telemetry.addLine("RT = Toggle outtake");
         telemetry.addLine("D-pad Up/Down = +/- 50 RPM");
         telemetry.addLine("Transfer waits for flywheel target speed.");
@@ -314,6 +330,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 boolean rightTrigger =
                         gamepad1.right_trigger > 0.5;
 
+                boolean x = gamepad1.x;
+
                 boolean dpadUp =
                         gamepad1.dpad_up;
 
@@ -386,6 +404,19 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     transferOn = !transferOn;
                 }
 
+                // X cancels forward feed and starts one timed reverse jog.
+                // Reverse is a manual clearing action, independent of flywheel speed.
+                double now = getRuntime();
+                if (x && !lastX && now >= reverseUntil) {
+                    transferOn = false;
+                    reverseUntil = now + TRANSFER_REVERSE_SECONDS;
+                }
+                boolean transferReversing = now < reverseUntil;
+                if (transferReversing) {
+                    transferOn = false;
+                }
+                lastX = x;
+
                 // Remember inputs for the next loop.
                 // This must happen after checking all toggles.
                 lastLeftTrigger = leftTrigger;
@@ -400,6 +431,12 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 intake.setPower(
                         intakeOn ? INTAKE_POWER : 0.0);
+
+                // Both intake servos follow the interlocked intake state.
+                leftIntakeServo.setPower(
+                        intakeOn ? INTAKE_SERVO_POWER : 0.0);
+                rightIntakeServo.setPower(
+                        intakeOn ? INTAKE_SERVO_POWER : 0.0);
 
                 double commandedRPM =
                         outtakeOn ? targetRPM : 0.0;
@@ -459,10 +496,11 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // pause transfer. Resume when speed recovers
                 // while the driver's request remains active.
                 boolean transferRunning =
-                        transferOn && flywheelReady;
+                        transferOn && flywheelReady && !transferReversing;
 
                 transfer.setPower(
-                        transferRunning ? TRANSFER_POWER : 0.0);
+                        transferReversing ? TRANSFER_REVERSE_POWER
+                                : transferRunning ? TRANSFER_POWER : 0.0);
 
                 // ==================================
                 // RGB INDICATOR LIGHTS
@@ -489,7 +527,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // Keep it OFF while waiting for flywheel speed.
                 // Turn it OFF whenever transfer is paused.
                 transferLED.setPosition(
-                        transferRunning ? LED_GREEN : LED_OFF);
+                        (transferRunning || transferReversing) ? LED_GREEN : LED_OFF);
 
                 // ==================================
                 // TELEMETRY
@@ -499,14 +537,19 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 telemetry.addData(
                         "Intake", outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                telemetry.addData("Left Intake Servo",
+                        outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                telemetry.addData("Right Intake Servo",
+                        outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
 
                 telemetry.addData(
                         "Transfer",
-                        transferRunning
-                                ? "RUNNING"
-                                : transferOn
-                                  ? "WAITING FOR SPEED"
-                                  : "OFF"
+                        transferReversing ? "REVERSING"
+                                : transferRunning
+                                  ? "RUNNING"
+                                  : transferOn
+                                    ? "WAITING FOR SPEED"
+                                    : "OFF"
                 );
 
                 telemetry.addData(
@@ -689,6 +732,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         rightRear.setPower(0.0);
 
         intake.setPower(0.0);
+        leftIntakeServo.setPower(0.0);
+        rightIntakeServo.setPower(0.0);
         transfer.setPower(0.0);
         outtake.setVelocity(0.0);
 
@@ -697,6 +742,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         outtakeLED.setPosition(LED_OFF);
         transferLED.setPosition(LED_OFF);
 
+        reverseUntil = 0.0;
+        lastX = false;
         // Clear toggle states when stopping.
         intakeOn = false;
         transferOn = false;
