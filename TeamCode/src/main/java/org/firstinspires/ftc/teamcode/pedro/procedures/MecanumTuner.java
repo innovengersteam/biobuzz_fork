@@ -11,7 +11,11 @@ enum Direction {
 
 public class MecanumTuner extends Procedure {
     public MecanumTuner() {
-        super("Mecanum Tuner", "A procedure to find the directions of mecanum wheels.");
+        this("Robot");
+    }
+
+    public MecanumTuner(String robotProfile) {
+        super(robotProfile + " - Mecanum Tuner", robotProfile + " - A procedure to find the directions of mecanum wheels.");
     }
 
     @Override

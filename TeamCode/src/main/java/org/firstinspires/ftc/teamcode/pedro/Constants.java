@@ -67,8 +67,13 @@ public class Constants {
     );
 
     public static Follower create(HardwareMap h) {
+        return create(h, new PinpointLocalizer(h, localizerConfig));
+    }
+
+    // Share the same localizer between manual driving and Pedro Hold.
+    public static Follower create(HardwareMap h, PinpointLocalizer localizer) {
         return new Follower(
-                new PinpointLocalizer(h, localizerConfig),
+                localizer,
                 new Mecanum(h, drivetrainConfig),
                 new Foresight(foresightConfig)
         );

@@ -13,22 +13,22 @@ import org.firstinspires.ftc.teamcode.pedro.procedures.Tests;
 
 public class ATuning {
     @Tuner
-    public static Procedure mecanumTuner() {
-        return new MecanumTuner();
+    public static Procedure robotAMecanumTuner() {
+        return new MecanumTuner("Robot-A");
     }
 
     @Tuner
-    public static Procedure pinpointTuner() {
-        return new PinpointTuner();
+    public static Procedure robotAPinpointTuner() {
+        return new PinpointTuner("Robot-A");
     }
 
     @Tuner
-    public static Procedure foresightTuner() {
-        return new ForesightTuner((hardwareMap) -> new PinpointLocalizer(hardwareMap, AConstants.localizerConfig), (hardwareMap) -> new Mecanum(hardwareMap, AConstants.drivetrainConfig));
+    public static Procedure robotAForesightTuner() {
+        return new ForesightTuner("Robot-A", (hardwareMap) -> new PinpointLocalizer(hardwareMap, AConstants.localizerConfig), (hardwareMap) -> new Mecanum(hardwareMap, AConstants.drivetrainConfig));
     }
 
     @Tuner
-    public static Procedure tests() {
-        return new Tests(hardwareMap -> new Mecanum(hardwareMap, AConstants.drivetrainConfig), (hardwareMap -> new PinpointLocalizer(hardwareMap, AConstants.localizerConfig)), () -> new Foresight(AConstants.foresightConfig));
+    public static Procedure robotATests() {
+        return new Tests("Robot-A", hardwareMap -> new Mecanum(hardwareMap, AConstants.drivetrainConfig), (hardwareMap -> new PinpointLocalizer(hardwareMap, AConstants.localizerConfig)), () -> new Foresight(AConstants.foresightConfig));
     }
 }

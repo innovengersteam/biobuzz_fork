@@ -1,5 +1,9 @@
 package org.firstinspires.ftc.teamcode;
 
+import com.pedropathing.follower.Follower;
+import com.pedropathing.math.Pose;
+import com.pedropathing.revhub.localizers.PinpointLocalizer;
+import org.firstinspires.ftc.teamcode.pedro.Constants;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.CRServo;
@@ -89,6 +93,12 @@ public class BioBuzzTeleOp extends LinearOpMode {
     // ==========================================
     // TOGGLE STATES
     // ==========================================
+
+    private PinpointLocalizer pedroLocalizer;
+    private Follower follower;
+    private boolean holdActive = false;
+    private boolean lastB = false;
+    private Pose holdPose;
 
     private boolean intakeOn = false;
 
@@ -209,6 +219,13 @@ public class BioBuzzTeleOp extends LinearOpMode {
         // Stop all mechanisms and turn OFF all LEDs.
         stopEverything();
 
+        // Initialize the robot-specific Pedro profile once.
+        pedroLocalizer = new PinpointLocalizer(hardwareMap, Constants.localizerConfig);
+        follower = Constants.create(hardwareMap, pedroLocalizer);
+        follower.setPose(Pose.zero());
+        // Preserve the manual drivetrain setup after Pedro initialization.
+        configureManualDrive();
+
         // ------------------------------------------
         // INITIAL TELEMETRY
         // ------------------------------------------
@@ -251,6 +268,10 @@ public class BioBuzzTeleOp extends LinearOpMode {
                 outtake.getMotorType().getMaxRPM()
         );
 
+        telemetry.addData("Selected robot profile", "Robot");
+        telemetry.addData("Pedro constants", "Constants");
+        telemetry.addLine("B = Hold when outtake ON; automatic at target RPM");
+        telemetry.addLine("Outtake OFF releases Hold.");
         telemetry.addLine("Press PLAY to start.");
         telemetry.update();
 
@@ -292,10 +313,8 @@ public class BioBuzzTeleOp extends LinearOpMode {
                         )
                 );
 
-                leftFront.setPower(lf / max * DRIVE_SPEED);
-                rightFront.setPower(rf / max * DRIVE_SPEED);
-                leftRear.setPower(lr / max * DRIVE_SPEED);
-                rightRear.setPower(rr / max * DRIVE_SPEED);
+                // Drive commands are applied after flywheel feedback below.
+
 
                 // ==================================
                 // READ BUTTONS
@@ -441,6 +460,32 @@ public class BioBuzzTeleOp extends LinearOpMode {
                                 && Math.abs(signedRPMError)
                                 <= FLYWHEEL_READY_TOLERANCE_RPM;
 
+                // Exactly one drivetrain owner per loop: manual or Pedro.
+                boolean b = gamepad1.b;
+                if (!outtakeOn) {
+                    if (holdActive) configureManualDrive();
+                    holdActive = false;
+                }
+                if (!holdActive) {
+                    // Keep odometry current while driving manually.
+                    pedroLocalizer.update();
+                    if (outtakeOn && ((b && !lastB) || flywheelReady)) {
+                        Pose current = pedroLocalizer.pose();
+                        holdPose = new Pose(current.x(), current.y(), current.heading());
+                        follower.hold(holdPose);
+                        holdActive = true;
+                    }
+                }
+                lastB = b;
+                if (holdActive) {
+                    follower.update();
+                } else {
+                    leftFront.setPower(lf / max * DRIVE_SPEED);
+                    rightFront.setPower(rf / max * DRIVE_SPEED);
+                    leftRear.setPower(lr / max * DRIVE_SPEED);
+                    rightRear.setPower(rr / max * DRIVE_SPEED);
+                }
+
                 // Transfer requires BOTH:
                 // 1. A transfer request from the driver.
                 // 2. Flywheel speed within target tolerance.
@@ -531,6 +576,12 @@ public class BioBuzzTeleOp extends LinearOpMode {
                         "Outtake LED command",
                         outtakeRunning ? "ON" : "OFF"
                 );
+
+                telemetry.addData("Selected robot profile", "Robot");
+                telemetry.addData("Pedro constants", "Constants");
+                telemetry.addData("Pedro Hold", holdActive ? "ACTIVE" : "MANUAL");
+                telemetry.addData("Pose", pedroLocalizer.pose());
+                if (holdActive) telemetry.addData("Hold target", holdPose);
 
                 telemetry.addLine("--- OUTTAKE ---");
 
@@ -641,6 +692,14 @@ public class BioBuzzTeleOp extends LinearOpMode {
     // ==========================================
     // STOP EVERYTHING
     // ==========================================
+
+    private void configureManualDrive() {
+        for (DcMotor motor : new DcMotor[]{leftFront, rightFront, leftRear, rightRear}) {
+            motor.setPower(0.0);
+            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        }
+    }
 
     private void stopEverything() {
         leftFront.setPower(0.0);

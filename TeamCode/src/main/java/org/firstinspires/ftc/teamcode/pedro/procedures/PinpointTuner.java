@@ -20,7 +20,11 @@ public class PinpointTuner extends Procedure {
         CUSTOM
     }
     public PinpointTuner() {
-        super("Pinpoint Tuner", "A procedure for tuning the Pinpoint localizer.");
+        this("Robot");
+    }
+
+    public PinpointTuner(String robotProfile) {
+        super(robotProfile + " - Pinpoint Tuner", robotProfile + " - A procedure for tuning the Pinpoint localizer.");
     }
 
     @Override
