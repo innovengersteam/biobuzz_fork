@@ -97,7 +97,7 @@ public class BioBuzzTeleOp extends LinearOpMode {
     private PinpointLocalizer pedroLocalizer;
     private Follower follower;
     private boolean holdActive = false;
-    private boolean lastB = false;
+    private boolean lastY = false;
     private Pose holdPose;
 
     private boolean intakeOn = false;
@@ -270,8 +270,8 @@ public class BioBuzzTeleOp extends LinearOpMode {
 
         telemetry.addData("Selected robot profile", "Robot");
         telemetry.addData("Pedro constants", "Constants");
-        telemetry.addLine("B = Hold when outtake ON; automatic at target RPM");
-        telemetry.addLine("Outtake OFF releases Hold.");
+        telemetry.addLine("Y press/release = Toggle Pedro Hold ON/OFF");
+        telemetry.addLine("Pedro Hold is independent of outtake.");
         telemetry.addLine("Press PLAY to start.");
         telemetry.update();
 
@@ -461,22 +461,24 @@ public class BioBuzzTeleOp extends LinearOpMode {
                                 <= FLYWHEEL_READY_TOLERANCE_RPM;
 
                 // Exactly one drivetrain owner per loop: manual or Pedro.
-                boolean b = gamepad1.b;
-                if (!outtakeOn) {
-                    if (holdActive) configureManualDrive();
-                    holdActive = false;
-                }
+                // Toggle only on Y release, independent of outtake and RPM.
+                boolean y = gamepad1.y;
                 if (!holdActive) {
                     // Keep odometry current while driving manually.
                     pedroLocalizer.update();
-                    if (outtakeOn && ((b && !lastB) || flywheelReady)) {
+                }
+                if (!y && lastY) {
+                    if (holdActive) {
+                        holdActive = false;
+                        configureManualDrive();
+                    } else {
                         Pose current = pedroLocalizer.pose();
                         holdPose = new Pose(current.x(), current.y(), current.heading());
                         follower.hold(holdPose);
                         holdActive = true;
                     }
                 }
-                lastB = b;
+                lastY = y;
                 if (holdActive) {
                     follower.update();
                 } else {
@@ -579,7 +581,7 @@ public class BioBuzzTeleOp extends LinearOpMode {
 
                 telemetry.addData("Selected robot profile", "Robot");
                 telemetry.addData("Pedro constants", "Constants");
-                telemetry.addData("Pedro Hold", holdActive ? "ACTIVE" : "MANUAL");
+                telemetry.addData("Pedro Hold", holdActive ? "ACTIVE (ON)" : "MANUAL (OFF)");
                 telemetry.addData("Pose", pedroLocalizer.pose());
                 if (holdActive) telemetry.addData("Hold target", holdPose);
 
@@ -722,5 +724,7 @@ public class BioBuzzTeleOp extends LinearOpMode {
         intakeOn = false;
         transferOn = false;
         outtakeOn = false;
+        holdActive = false;
+        lastY = false;
     }
 }
