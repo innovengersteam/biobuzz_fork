@@ -1,341 +1,212 @@
 package org.firstinspires.ftc.teamcode;
 
-import com.qualcomm.hardware.gobilda.GoBildaPinpointDriver;
+import com.pedropathing.api.Paths;
+import com.pedropathing.api.PoseFactory;
+import com.pedropathing.follower.Follower;
+import com.pedropathing.math.Pose;
+import com.pedropathing.paths.Path;
 import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
-import com.qualcomm.robotcore.hardware.CRServo;
-import com.qualcomm.robotcore.hardware.DcMotor;
-import com.qualcomm.robotcore.hardware.DcMotorEx;
-import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.*;
 import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
 import com.qualcomm.robotcore.util.ElapsedTime;
-import com.qualcomm.robotcore.util.Range;
-import org.firstinspires.ftc.robotcore.external.navigation.AngleUnit;
-import org.firstinspires.ftc.robotcore.external.navigation.DistanceUnit;
-import org.firstinspires.ftc.robotcore.external.navigation.Pose2D;
+import org.firstinspires.ftc.teamcode.pedro.AConstants;
 
-@Autonomous(name = "Wait Shoot Park", group = "BioBuzz")
+@Autonomous(name = "WaitShootPark - Robot A", group = "BioBuzz")
 public class WaitShootPark extends LinearOpMode {
-    // ==========================================
-    // AUTONOMOUS PLAN (PSEUDOCODE)
-    // ==========================================
-    // 1. Drive forward 4 inches.
-    // 2. Turn left 43 degrees to face the shooting direction.
-    // 3. Wait 15 seconds for our alliance partner to tip the hive.
-    // 4. Start the outtake at 2,800 RPM and the transfer together.
-    // 5. Shoot for 5 seconds, then stop both mechanisms.
-    // 6. Turn right to return to the starting heading.
-    // 7. Drive forward 11 inches.
-    // 8. Strafe right 8 inches to the parking spot.
-    // If a movement fails or STOP is pressed, stop and end the routine.
-
-    // ==========================================
-    // PINPOINT SETTINGS
-    // ==========================================
-    // These are the same settings used by the working LazyMove program.
-    private static final boolean POD_SETUP_VERIFIED = true;
-    private static final double X_POD_OFFSET_MM = 152.4;
-    private static final double Y_POD_OFFSET_MM = 203.2;
-    private static final GoBildaPinpointDriver.GoBildaOdometryPods POD_TYPE =
-            GoBildaPinpointDriver.GoBildaOdometryPods.goBILDA_4_BAR_POD;
-    private static final GoBildaPinpointDriver.EncoderDirection X_DIRECTION =
-            GoBildaPinpointDriver.EncoderDirection.REVERSED;
-    private static final GoBildaPinpointDriver.EncoderDirection Y_DIRECTION =
-            GoBildaPinpointDriver.EncoderDirection.FORWARD;
-
-    // ==========================================
-    // AUTONOMOUS SETTINGS
-    // ==========================================
-    // Change these values if the timing or parking distance needs adjustment.
-    private static final double WAIT_SECONDS = 15.0;
-    private static final double SHOOT_SECONDS = 5.0;
-    private static final double OUTTAKE_RPM = 2850.0;
-    private static final double OUTTAKE_TICKS_PER_REV = 28.0;
-    private static final double TRANSFER_POWER = 1.0;
-    private static final double INITIAL_FORWARD_INCHES = 4.0;
-    private static final double PARK_FORWARD_INCHES = 11.0;
-    private static final double PARK_STRAFE_RIGHT_INCHES = 10.0;
-    // Acceptable distance and heading errors, plus movement safety limits.
-    private static final double DISTANCE_TOLERANCE = 0.25;
-    private static final double HEADING_TOLERANCE = Math.toRadians(2.0);
-    private static final double HEADING_KP = 1.5;
-    private static final double MAX_TURN_POWER = 0.22;
-    private static final double TURN_TIMEOUT_SECONDS = 8.0;
-    private static final double DRIVE_TIMEOUT_SECONDS = 8.0;
-
-    private DcMotor[] drive;
+    // 1. Robot A settings from BioBuzzTeleOpA.
+    private static final double WAIT_SECONDS = 12.0;
+    private static final double SHOOT_SECONDS = 8.0; // Includes spin-up.
+    private static final double END_SECONDS = 28.0;
+    private static final double TARGET_RPM = 2700.0;
+    private static final double RPM_TOLERANCE = 50.0;
+    private static final double TICKS_PER_REV = 28.0;
+    private static final double TRANSFER_POWER = -0.10;
+    private static final double LED_OFF = 0.0, LED_RED = 0.280,
+            LED_GREEN = 0.500, LED_BLUE = 0.611;
+    private final ElapsedTime autoTimer = new ElapsedTime();
+    private Follower follower;
+    private DcMotor intake;
     private DcMotorEx outtake;
-    private CRServo transfer;
-    private GoBildaPinpointDriver odo;
+    private CRServo transfer, leftIntakeServo, rightIntakeServo;
+    private Servo intakeLED, outtakeLED, transferLED;
 
-    @Override
-    public void runOpMode() throws InterruptedException {
-        // STEP 0: Set up the four drive motors using their configured names.
-        DcMotor lf = hardwareMap.get(DcMotor.class, "leftFront");
-        DcMotor rf = hardwareMap.get(DcMotor.class, "rightFront");
-        DcMotor lr = hardwareMap.get(DcMotor.class, "leftRear");
-        DcMotor rr = hardwareMap.get(DcMotor.class, "rightRear");
-        drive = new DcMotor[]{lf, rf, lr, rr};
-        lf.setDirection(DcMotorSimple.Direction.REVERSE);
-        lr.setDirection(DcMotorSimple.Direction.REVERSE);
-        rf.setDirection(DcMotorSimple.Direction.FORWARD);
-        rr.setDirection(DcMotorSimple.Direction.FORWARD);
-        for (DcMotor motor : drive) {
-            motor.setPower(0);
-            motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
-            motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
-        }
+    // 2. Exact Pedro Visualizer coordinates.
+    private final PoseFactory poseFactory = PoseFactory.degrees();
+    private final Pose start = poseFactory.of(118.3065, 10.2696, 90);
+    private final Pose forward = poseFactory.of(118.2409, 14.5239, 90);
+    private final Pose toShootStart = poseFactory.of(118.2409, 14.5239, 90);
+    private final Pose toShoot = poseFactory.of(106.9746, 14.8421, 118);
+    private final Pose toParkStart = poseFactory.of(106.9746, 14.8421, 118);
+    private final Pose toPark = poseFactory.of(128.7678, 23.2732, 90);
 
-        // Keep the intake and its servos stopped during autonomous.
-        hardwareMap.get(DcMotor.class, "intake").setPower(0);
-        hardwareMap.get(CRServo.class, "leftIntakeServo").setPower(0);
-        hardwareMap.get(CRServo.class, "rightIntakeServo").setPower(0);
-        // Set up the transfer and outtake with the same directions as TeleOp.
-        transfer = hardwareMap.get(CRServo.class, "transfer");
-        transfer.setDirection(DcMotorSimple.Direction.REVERSE);
-        transfer.setPower(0);
+    public Path forward() { return Paths.line(start, forward).linear(start, forward); }
+    public Path toShoot() { return Paths.line(toShootStart, toShoot).linear(toShootStart, toShoot); }
+    public Path toPark() { return Paths.line(toParkStart, toPark).linear(toParkStart, toPark); }
+
+    // 3. Autonomous sequence. No gamepad controls are needed.
+    @Override public void runOpMode() {
+        follower = AConstants.create(hardwareMap);
+        intake = hardwareMap.get(DcMotor.class, "intake");
         outtake = hardwareMap.get(DcMotorEx.class, "outtake");
-        outtake.setDirection(DcMotorSimple.Direction.FORWARD);
-        outtake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
-        // Match the 1:1 outtake motor configuration in BioBuzz TeleOp.
-        MotorConfigurationType outtakeType = outtake.getMotorType().clone();
-        outtakeType.setTicksPerRev(OUTTAKE_TICKS_PER_REV);
-        outtakeType.setGearing(1.0);
-        outtakeType.setMaxRPM(6000.0);
-        outtake.setMotorType(outtakeType);
-        outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-        outtake.setVelocity(0);
-
-        // Set up Pinpoint so it can measure position and heading.
-        odo = hardwareMap.get(GoBildaPinpointDriver.class, "odometry");
-        odo.setOffsets(X_POD_OFFSET_MM, Y_POD_OFFSET_MM, DistanceUnit.MM);
-        odo.setEncoderResolution(POD_TYPE);
-        odo.setEncoderDirections(X_DIRECTION, Y_DIRECTION);
-        odo.resetPosAndIMU(); // Keep the robot stationary during calibration.
-
+        transfer = hardwareMap.get(CRServo.class, "transfer");
+        leftIntakeServo = hardwareMap.get(CRServo.class, "leftIntakeServo");
+        rightIntakeServo = hardwareMap.get(CRServo.class, "rightIntakeServo");
+        intakeLED = hardwareMap.get(Servo.class, "intakeLED");
+        outtakeLED = hardwareMap.get(Servo.class, "outtakeLED");
+        transferLED = hardwareMap.get(Servo.class, "transferLED");
         try {
-            // Before PLAY: wait while Pinpoint calibrates and show its status.
-            while (!isStarted() && !isStopRequested()) {
-                odo.update();
-                telemetry.addData("Odometry status", odo.getDeviceStatus());
-                telemetry.addData("Heading (degrees)", "%.1f",
-                        odo.getPosition().getHeading(AngleUnit.DEGREES));
-                telemetry.addLine(POD_SETUP_VERIFIED
-                        ? "Keep robot stationary; press PLAY when READY."
-                        : "CHECK MODE: verify pods before enabling motion.");
-                telemetry.update();
-                sleep(20);
-            }
-            if (isStopRequested() || !POD_SETUP_VERIFIED) return;
-            if (!odometryReady()) return;
-            // Record the starting position and heading as zero.
-            odo.setPosition(new Pose2D(DistanceUnit.INCH, 0, 0, AngleUnit.RADIANS, 0));
-
-            // STEP 1: Drive forward 4 inches from the starting position.
-            if (!driveForward(INITIAL_FORWARD_INCHES)) return;
-
-            // STEP 2: Turn left 43 degrees toward the shooting direction.
-            // If the turn fails, stop here instead of continuing.
-            if (!turnTo(Math.toRadians(43))) return;
-            outtake.setVelocity(OUTTAKE_RPM * OUTTAKE_TICKS_PER_REV / 60.0);
-
-            // STEP 3: Stay still for 15 seconds while the alliance partner tips the hive.
-            if (!waitWithTelemetry(WAIT_SECONDS)) return;
-
-            // STEP 4: Start the outtake at 2,800 RPM and start the transfer.
-            // Both start together; the flywheel may still be spinning up as feeding begins.
-            // outtake.setVelocity(OUTTAKE_RPM * OUTTAKE_TICKS_PER_REV / 60.0);
-            transfer.setPower(TRANSFER_POWER);
-            // STEP 5: Keep shooting for 5 seconds and display the outtake speed.
-            ElapsedTime shootTimer = new ElapsedTime();
-            while (opModeIsActive() && shootTimer.seconds() < SHOOT_SECONDS) {
-                telemetry.addData("Step", "Shooting");
-                telemetry.addData("Seconds remaining", "%.1f", SHOOT_SECONDS - shootTimer.seconds());
-                telemetry.addData("Target RPM", "%.0f", OUTTAKE_RPM);
-                telemetry.addData("Actual signed RPM", "%.0f",
-                        outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV);
-                telemetry.update();
-                sleep(20);
-            }
-            // Stop feeding and stop commanding the flywheel after shooting.
-            transfer.setPower(0);
-            outtake.setVelocity(0);
-            if (!opModeIsActive()) return;
-
-            // STEP 6: Turn right to the original starting heading (0 degrees).
-            if (!turnTo(0)) return;
-            if (!odometryReady()) return;
-            // Start the parking move in the robot's current direction.
-            odo.setPosition(new Pose2D(DistanceUnit.INCH, 0, 0, AngleUnit.RADIANS, 0));
-            // STEP 7: Drive forward 11 inches.
-            if (!driveForward(PARK_FORWARD_INCHES)) return;
-            if (!odometryReady()) return;
-
-            // Reset the local pose so the strafe starts from zero at the
-            // robot's current position and heading.
-            odo.setPosition(new Pose2D(DistanceUnit.INCH, 0, 0, AngleUnit.RADIANS, 0));
-
-            // STEP 8: Strafe right 8 inches to the parking spot.
-            if (!strafeRight(PARK_STRAFE_RIGHT_INCHES)) return;
-            telemetry.addLine("Parking complete");
+            configureHardware();
+            stopMechanisms();
+            follower.setPose(start);
+            follower.update();
+            telemetry.addLine("Robot A - WaitShootPark ready");
             telemetry.update();
+            waitForStart();
+            if (isStopRequested()) return;
+            autoTimer.reset();
+
+            // Step 1: Wait stationary for the alliance partner.
+            while (active() && autoTimer.seconds() < WAIT_SECONDS) {
+                follower.update();
+                report("Waiting for alliance partner");
+                idle();
+            }
+            // Step 2: Follow both approach segments in order.
+            if (!runPath(forward(), forward, "Move forward")) return;
+            if (!runPath(toShoot(), toShoot, "Move to shooting pose")) return;
+
+            // Step 3: Shoot stationary for eight seconds, including spin-up.
+            shoot();
+            // Step 4: Park, with all mechanisms off.
+            if (!runPath(toPark(), toPark, "Move to parking pose")) return;
+
+            // Step 5: Hold only after parking is confirmed.
+            if (active() && atPose(toPark)) {
+                follower.hold(toPark);
+                while (active()) {
+                    follower.update();
+                    report("Final parking hold");
+                    idle();
+                }
+            }
         } finally {
-            // Always stop the drive, transfer and outtake when the routine ends.
-            setDrive(0, 0, 0);
-            transfer.setPower(0);
-            outtake.setVelocity(0);
+            try { stopMechanisms(); } finally { follower.stop(); }
         }
     }
 
-    // ==========================================
-    // HELPER: TURN TO A HEADING
-    // ==========================================
-    // Compare the target heading with Pinpoint, turn toward it, and stop
-    // within the tolerance. A fault or timeout prevents later steps.
-    private boolean turnTo(double targetHeading) throws InterruptedException {
-        ElapsedTime timer = new ElapsedTime();
-        while (opModeIsActive() && timer.seconds() < TURN_TIMEOUT_SECONDS) {
-            if (!odometryReady()) { setDrive(0, 0, 0); return false; }
-            double heading = odo.getPosition().getHeading(AngleUnit.RADIANS);
-            if (!Double.isFinite(heading)) return fail("Invalid heading");
-            double error = wrap(targetHeading - heading);
-            if (Math.abs(error) <= HEADING_TOLERANCE) {
-                setDrive(0, 0, 0);
-                return true;
+    // 4. Robot A motor and servo configuration.
+    private void configureHardware() {
+        intake.setPower(0);
+        intake.setDirection(DcMotorSimple.Direction.FORWARD);
+        intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        intake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        outtake.setPower(0);
+        MotorConfigurationType type = outtake.getMotorType().clone();
+        type.setTicksPerRev(TICKS_PER_REV);
+        type.setGearing(1.0);
+        type.setMaxRPM(6000.0);
+        outtake.setMotorType(type);
+        outtake.setDirection(DcMotorSimple.Direction.FORWARD);
+        outtake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+        configureAxon(transfer, DcMotorSimple.Direction.REVERSE);
+        configureAxon(leftIntakeServo, DcMotorSimple.Direction.FORWARD);
+        configureAxon(rightIntakeServo, DcMotorSimple.Direction.REVERSE);
+        configureLED(intakeLED);
+        configureLED(outtakeLED);
+        configureLED(transferLED);
+    }
+
+    private void configureAxon(CRServo servo, DcMotorSimple.Direction direction) {
+        servo.setPower(0);
+        if (!(servo instanceof PwmControl)) throw new IllegalStateException("AXON requires PWM control");
+        ((PwmControl) servo).setPwmRange(new PwmControl.PwmRange(500, 2500));
+        servo.setDirection(direction);
+        servo.setPower(0);
+    }
+
+    private void configureLED(Servo led) {
+        if (!(led instanceof PwmControl)) throw new IllegalStateException("RGB LED requires PWM control");
+        ((PwmControl) led).setPwmRange(new PwmControl.PwmRange(600, 2400));
+        led.setDirection(Servo.Direction.FORWARD);
+        led.scaleRange(0, 1);
+        led.setPosition(LED_OFF);
+    }
+
+    // 5. Shooting interlocks and LED commands.
+    private void shoot() {
+        if (!active()) return;
+        stopMechanisms(); // Intake and both intake servos remain OFF.
+        ElapsedTime shotTimer = new ElapsedTime();
+        try {
+            // Restore velocity control after braking mode.
+            outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
+            outtake.setVelocity(TARGET_RPM * TICKS_PER_REV / 60.0);
+            outtakeLED.setPosition(LED_RED);
+            while (active() && shotTimer.seconds() < SHOOT_SECONDS) {
+                boolean ready = Math.abs(actualRPM() - TARGET_RPM) <= RPM_TOLERANCE;
+                transfer.setPower(ready ? TRANSFER_POWER : 0.0);
+                transferLED.setPosition(ready ? LED_GREEN : LED_OFF);
+                follower.update();
+                report(ready ? "Shooting - transfer ON" : "Flywheel not ready - transfer OFF");
+                idle();
             }
-            // Pinpoint positive heading is left; positive drive turn is right.
-            double turn = -Math.copySign(
-                    Range.clip(Math.abs(error) * HEADING_KP, 0.10, MAX_TURN_POWER), error);
-            setDrive(0, 0, turn);
-            telemetry.addData("Step", "Turning");
-            telemetry.addData("Target heading", "%.1f degrees", Math.toDegrees(targetHeading));
-            telemetry.addData("Heading", "%.1f degrees", Math.toDegrees(heading));
-            telemetry.addData("Heading error", "%.1f degrees", Math.toDegrees(error));
-            telemetry.update();
-            sleep(20);
-        }
-        return fail("Turn timed out or stopped");
+        } finally { stopMechanisms(); }
     }
 
-    // HELPER: Wait while showing the remaining time on the Driver Station.
-    private boolean waitWithTelemetry(double seconds) throws InterruptedException {
-        ElapsedTime timer = new ElapsedTime();
-        while (opModeIsActive() && timer.seconds() < seconds) {
-            telemetry.addData("Step", "Waiting for alliance partner");
-            telemetry.addData("Seconds remaining", "%.1f", seconds - timer.seconds());
-            telemetry.update();
-            sleep(20);
+    private double actualRPM() { return outtake.getVelocity() * 60.0 / TICKS_PER_REV; }
+    private boolean active() { return opModeIsActive() && autoTimer.seconds() < END_SECONDS; }
+
+    // 6. Path execution. Abort if a path ends away from its target.
+    private boolean runPath(Path path, Pose target, String stage) {
+        if (!active()) return false;
+        follower.follow(path);
+        while (active() && follower.following()) {
+            follower.update();
+            report(stage);
+            idle();
         }
-        return opModeIsActive();
+        boolean reached = active() && atPose(target);
+        if (!reached) report(stage + " - endpoint not confirmed; stopping");
+        return reached;
     }
 
-    // HELPER: Drive forward using Pinpoint for distance, sideways drift,
-    // and heading corrections. Stop on a fault or timeout.
-    private boolean driveForward(double target) throws InterruptedException {
-        ElapsedTime timer = new ElapsedTime();
-        while (opModeIsActive() && timer.seconds() < DRIVE_TIMEOUT_SECONDS) {
-            if (!odometryReady()) { setDrive(0, 0, 0); return false; }
-            Pose2D pose = odo.getPosition();
-            double x = pose.getX(DistanceUnit.INCH);
-            double y = pose.getY(DistanceUnit.INCH);
-            double heading = pose.getHeading(AngleUnit.RADIANS);
-            if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(heading))
-                return fail("Invalid odometry");
-            double error = target - x;
-            double wrappedHeading = wrap(heading);
-            boolean distanceReached = Math.abs(error) <= DISTANCE_TOLERANCE;
-            boolean headingReached = Math.abs(wrappedHeading) <= HEADING_TOLERANCE;
-            if (distanceReached && headingReached) {
-                setDrive(0, 0, 0);
-                return true;
-            }
-            // Slow down near the target and correct drift and heading.
-            double forward = distanceReached ? 0.0 : Math.copySign(
-                    Range.clip(Math.abs(error) * 0.05, 0.10, 0.30), error);
-            double strafe = Range.clip(y * 0.04, -0.12, 0.12);
-            double turn = headingReached ? 0.0 : Range.clip(
-                    wrappedHeading * HEADING_KP, -MAX_TURN_POWER, MAX_TURN_POWER);
-            setDrive(forward, strafe, turn);
-            telemetry.addData("Step", "Driving forward");
-            telemetry.addData("Forward inches", "%.2f / %.2f", x, target);
-            telemetry.addData("Left inches", "%.2f", y);
-            telemetry.addData("Heading degrees", "%.1f", Math.toDegrees(wrappedHeading));
-            telemetry.update();
-            sleep(20);
-        }
-        return fail("Parking drive timed out or stopped");
+    private boolean atPose(Pose target) {
+        Pose current = follower.pose();
+        double distance = Math.hypot(current.x() - target.x(), current.y() - target.y());
+        double angle = current.heading() - target.heading();
+        double degrees = Math.abs(Math.toDegrees(Math.atan2(Math.sin(angle), Math.cos(angle))));
+        return distance <= 1.0 && degrees <= 5.0;
     }
 
-    // HELPER: Strafe right using the Y pod and hold the starting heading.
-    // Pinpoint Y is positive to the left, so right is negative Y.
-    private boolean strafeRight(double inches) throws InterruptedException {
-        ElapsedTime timer = new ElapsedTime();
-        double targetY = -inches;
-        while (opModeIsActive() && timer.seconds() < DRIVE_TIMEOUT_SECONDS) {
-            if (!odometryReady()) { setDrive(0, 0, 0); return false; }
-            Pose2D pose = odo.getPosition();
-            double x = pose.getX(DistanceUnit.INCH);
-            double y = pose.getY(DistanceUnit.INCH);
-            double heading = pose.getHeading(AngleUnit.RADIANS);
-            if (!Double.isFinite(x) || !Double.isFinite(y) || !Double.isFinite(heading))
-                return fail("Invalid odometry");
-
-            double errorY = targetY - y;
-            double wrappedHeading = wrap(heading);
-            boolean distanceReached = Math.abs(errorY) <= DISTANCE_TOLERANCE;
-            boolean headingReached = Math.abs(wrappedHeading) <= HEADING_TOLERANCE;
-            if (distanceReached && headingReached) {
-                setDrive(0, 0, 0);
-                return true;
-            }
-            // Positive drive strafe is right, opposite to Pinpoint positive Y.
-            double strafe = distanceReached ? 0.0 : -Math.copySign(
-                    Range.clip(Math.abs(errorY) * 0.05, 0.10, 0.30), errorY);
-            // Correct unwanted forward/backward drift while strafing.
-            double forward = Range.clip(-x * 0.04, -0.12, 0.12);
-            double turn = headingReached ? 0.0 : Range.clip(
-                    wrappedHeading * HEADING_KP, -MAX_TURN_POWER, MAX_TURN_POWER);
-            setDrive(forward, strafe, turn);
-            telemetry.addData("Step", "Strafing right to parking spot");
-            telemetry.addData("Right inches", "%.2f / %.2f", -y, inches);
-            telemetry.addData("Forward drift (inches)", "%.2f", x);
-            telemetry.addData("Heading degrees", "%.1f", Math.toDegrees(wrappedHeading));
-            telemetry.update();
-            sleep(20);
-        }
-        return fail("Parking strafe timed out or stopped");
+    // 7. Stop all mechanisms and turn off all LEDs.
+    private void stopMechanisms() {
+        transfer.setPower(0);
+        // Stop feeding first, then electrically brake without reverse power.
+        outtake.setPower(0);
+        outtake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+        outtake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+        outtake.setPower(0);
+        intake.setPower(0);
+        leftIntakeServo.setPower(0);
+        rightIntakeServo.setPower(0);
+        intakeLED.setPosition(LED_OFF);
+        outtakeLED.setPosition(LED_OFF);
+        transferLED.setPosition(LED_OFF);
     }
 
-    // HELPER: Update Pinpoint and make sure it is ready to guide the robot.
-    private boolean odometryReady() {
-        odo.update();
-        if (odo.getDeviceStatus() != GoBildaPinpointDriver.DeviceStatus.READY) {
-            telemetry.addData("Stopped: odometry", odo.getDeviceStatus());
-            telemetry.update();
-            return false;
-        }
-        return true;
-    }
-
-    // HELPER: Stop the wheels and report why a movement could not finish.
-    private boolean fail(String message) {
-        setDrive(0, 0, 0);
-        telemetry.addLine(message);
+    private void report(String stage) {
+        telemetry.addData("Robot", "Robot A");
+        telemetry.addData("Stage", stage);
+        telemetry.addData("Auto seconds", "%.2f", autoTimer.seconds());
+        telemetry.addData("Seconds to cutoff", "%.2f", Math.max(0, END_SECONDS - autoTimer.seconds()));
+        telemetry.addData("X", follower.pose().x());
+        telemetry.addData("Y", follower.pose().y());
+        telemetry.addData("Heading degrees", Math.toDegrees(follower.pose().heading()));
+        telemetry.addData("Target RPM", TARGET_RPM);
+        telemetry.addData("Actual RPM", actualRPM());
+        telemetry.addData("Transfer power", transfer.getPower());
         telemetry.update();
-        return false;
-    }
-
-    // HELPER: Keep a heading error between -180 and +180 degrees.
-    private double wrap(double angle) {
-        return Math.atan2(Math.sin(angle), Math.cos(angle));
-    }
-
-    // HELPER: Convert forward, sideways, and turning commands into wheel power.
-    private void setDrive(double forward, double strafe, double turn) {
-        double[] power = {forward + strafe + turn, forward - strafe - turn,
-                forward - strafe + turn, forward + strafe - turn};
-        double scale = 1.0;
-        for (double value : power) scale = Math.max(scale, Math.abs(value));
-        for (int i = 0; i < drive.length; i++) drive[i].setPower(power[i] / scale);
     }
 }

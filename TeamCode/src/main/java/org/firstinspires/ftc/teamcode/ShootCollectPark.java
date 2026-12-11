@@ -108,16 +108,18 @@ public class ShootCollectPark extends LinearOpMode {
     private final PoseFactory poseFactory = PoseFactory.degrees();
     private final Pose shoot = poseFactory.of(59.5906, 10.0204, 90);
     private final Pose collectStart = poseFactory.of(59.5906, 10.0204, 90);
-    private final Pose collect = poseFactory.of(9.1469, 12.0556, 90);
+    private final Pose collect = poseFactory.of(9.0567, 11.2699, 83);
     private final Pose collectControl1 = poseFactory.of(44.5173, 29.92, 0);
-    private final Pose parkStart = poseFactory.of(9.1469, 12.0556, 90);
+    private final Pose parkStart = poseFactory.of(9.0567, 11.2699, 90);
     private final Pose park = poseFactory.of(17.7654, 93.439, 90);
     private final Pose parkControl1 = poseFactory.of(35.815, 76.6487, 0);
+
 
     private static final double SHOOT_SECONDS = 9.0;
     private static final double COLLECT_SECONDS = 4.0;
     private static final double COLLECT_TIMEOUT = 9.0;
     private static final double AUTO_LIMIT = 29.5;
+    private static final double PARK_HOLD_END = 28.0;
     private final ElapsedTime autoTimer = new ElapsedTime();
 
     @Override public void runOpMode() {
@@ -196,7 +198,7 @@ public class ShootCollectPark extends LinearOpMode {
                 DcMotor.ZeroPowerBehavior.BRAKE);
 
         outtake.setZeroPowerBehavior(
-                DcMotor.ZeroPowerBehavior.FLOAT);
+                DcMotor.ZeroPowerBehavior.BRAKE);
 
         // ------------------------------------------
         // MOTOR MODES
@@ -233,8 +235,9 @@ public class ShootCollectPark extends LinearOpMode {
         autoTimer.reset();
         follower.setPose(shoot);
         follower.update();
-        // Shoot immediately at the starting pose; seven seconds includes spin-up.
+        // Shoot immediately at the starting pose; nine seconds includes spin-up.
         ElapsedTime shotTimer = new ElapsedTime();
+        outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         outtake.setVelocity(START_RPM * OUTTAKE_TICKS_PER_REV / 60.0);
         outtakeLED.setPosition(LED_RED);
         shotTimer.reset();
@@ -279,6 +282,14 @@ public class ShootCollectPark extends LinearOpMode {
             parkPath = Paths.curve(current, parkControl1, park).linear(current, park);
         }
         if (!followPath(parkPath, park, 12.0, "Park")) return;
+        // Hold only after the parking endpoint is confirmed.
+        if (active() && autoTimer.seconds() < PARK_HOLD_END && aligned(park)) {
+            follower.hold(park);
+            while (active() && autoTimer.seconds() < PARK_HOLD_END) {
+                follower.update();
+                report("Final parking hold");
+            }
+        }
         report("Complete");
         } finally { stopEverything(); }
     }
@@ -322,7 +333,13 @@ public class ShootCollectPark extends LinearOpMode {
 
     private void stopMechanisms() {
         if (transfer != null) transfer.setPower(0);
-        if (outtake != null) { outtake.setVelocity(0); outtake.setPower(0); }
+        if (outtake != null) {
+            outtake.setVelocity(0);
+            outtake.setPower(0);
+            outtake.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+            outtake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
+            outtake.setPower(0);
+        }
         if (intake != null) intake.setPower(0);
         if (leftIntakeServo != null) leftIntakeServo.setPower(0);
         if (rightIntakeServo != null) rightIntakeServo.setPower(0);
@@ -332,6 +349,7 @@ public class ShootCollectPark extends LinearOpMode {
 
     private void stopEverything() {
         stopMechanisms();
+        if (follower != null) follower.stop();
         for (DcMotor motor : new DcMotor[]{leftFront, rightFront, leftRear, rightRear})
             if (motor != null) motor.setPower(0);
     }
