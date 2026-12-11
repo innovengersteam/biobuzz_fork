@@ -8,6 +8,7 @@ import com.pedropathing.paths.Path;
 
 import com.qualcomm.robotcore.eventloop.opmode.Autonomous;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
+import com.qualcomm.robotcore.util.ElapsedTime;
 
 // Use Robot A's Pedro Pathing constants
 import org.firstinspires.ftc.teamcode.pedro.AConstants;
@@ -19,6 +20,8 @@ public class LazyMoveShort extends LinearOpMode {
     // 1. PEDRO PATHING FOLLOWER
     // ==========================================
 
+    private static final double HOLD_END_SECONDS = 28.0;
+    private final ElapsedTime autoTimer = new ElapsedTime();
     private Follower follower;
 
     private final PoseFactory poseFactory =
@@ -68,7 +71,7 @@ public class LazyMoveShort extends LinearOpMode {
         telemetry.addData("Robot", "Robot A");
         telemetry.addData("Constants", "AConstants");
         telemetry.addData("Starting Heading", 270);
-        telemetry.addLine("LazyMoveShort Ready");
+        telemetry.addLine("LazyMoveShort Ready - Parking Hold Enabled");
         telemetry.update();
 
         // Wait for the PLAY button
@@ -78,13 +81,16 @@ public class LazyMoveShort extends LinearOpMode {
             return;
         }
 
+        autoTimer.reset(); // Start timing immediately after PLAY.
+
         try {
 
             // Start following the path without Ivy
             follower.follow(drivePath);
 
             // Continue until the path is complete
-            while (opModeIsActive() && follower.following()) {
+            while (opModeIsActive() && follower.following()
+                    && autoTimer.seconds() < HOLD_END_SECONDS) {
 
                 // Update Pedro localization and drivetrain
                 follower.update();
@@ -118,15 +124,33 @@ public class LazyMoveShort extends LinearOpMode {
                 idle();
             }
 
-            if (opModeIsActive()) {
-                telemetry.addLine("Path Complete");
-                telemetry.update();
+            // Hold only the final parking pose after path completion.
+            if (opModeIsActive() && !follower.following()
+                    && autoTimer.seconds() < HOLD_END_SECONDS) {
+                follower.hold(path1);
+                while (opModeIsActive() && autoTimer.seconds() < HOLD_END_SECONDS) {
+                    follower.update();
+                    telemetry.addData("Status", "Parking Hold");
+                    telemetry.addData("Auto Time (s)", autoTimer.seconds());
+                    telemetry.addData("Hold Remaining (s)",
+                            Math.max(0, HOLD_END_SECONDS - autoTimer.seconds()));
+                    telemetry.addData("X", follower.pose().x());
+                    telemetry.addData("Y", follower.pose().y());
+                    telemetry.addData("Heading (degrees)",
+                            Math.toDegrees(follower.pose().heading()));
+                    telemetry.update();
+                    idle();
+                }
             }
 
         } finally {
 
-            // Stop the follower when autonomous ends
+            // Release hold at 28 seconds, or immediately on STOP.
             follower.stop();
+        }
+        if (opModeIsActive()) {
+            telemetry.addLine("Autonomous complete - drivetrain stopped");
+            telemetry.update();
         }
     }
 }

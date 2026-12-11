@@ -19,7 +19,7 @@ import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
 
 
-@Autonomous(name = "Shoot Collect Shoot Park A", group = "BioBuzz")
+@Autonomous(name = "Shoot Collect Shoot Park A V3", group = "BioBuzz")
 public class ShootCollectShootPark extends LinearOpMode {
     // ==========================================
     // HARDWARE
@@ -113,25 +113,33 @@ public class ShootCollectShootPark extends LinearOpMode {
     private final Pose toHiveStart = collect;
     private final Pose toHive = poseFactory.of(33.5675, 45.3547, 90);
     private final Pose toShootStart = poseFactory.of(33.5675, 45.3547, 90);
-    private final Pose toShoot = poseFactory.of(34.5667, 126.4414, 90);
-    private final Pose shootDirectionStart = poseFactory.of(34.5667, 126.4414, 90);
-    private final Pose shootDirection = poseFactory.of(33.2161, 127.6145, 298);
-    private final Pose toParkStart = poseFactory.of(33.2161, 127.6145, 298);
-    private final Pose toPark = poseFactory.of(14.2465, 120.3021, 0);
-
-
+    private final Pose toShoot = poseFactory.of(34.5893, 124.3944, 90);
+    private final Pose shootDirectionStart = poseFactory.of(34.5893, 124.3944, 90);
+    private final Pose shootDirection = poseFactory.of(33.6001, 126.3915, 300);
+    private final Pose toParkStart = poseFactory.of(33.6001, 126.3915, 300);
+    private final Pose toPark = poseFactory.of(16.1862, 120.0398, 0);
+    
     public Path toHive() { return Paths.line(toHiveStart, toHive).linear(toHiveStart, toHive); }
     public Path toShoot() { return Paths.line(toShootStart, toShoot).linear(toShootStart, toShoot); }
     public Path shootDirection() { return Paths.line(shootDirectionStart, shootDirection).linear(shootDirectionStart, shootDirection); }
     public Path toPark() { return Paths.line(toParkStart, toPark).linear(toParkStart, toPark); }
 
-    private static final double SHOOT_SECONDS = 9.0;
+    private static final double SHOOT_SECONDS = 8.0;
     private static final double SECOND_SHOOT_SECONDS = 8.0;
     private static final double PARK_RESERVE_SECONDS = 3.0;
-    private static final double COLLECT_SECONDS = 4.0;
-    private static final double COLLECT_TIMEOUT = 9.0;
-    private static final double AUTO_LIMIT = 29.5;
-    private static final double PARK_HOLD_END = 28.0;
+    private static final double COLLECT_SECONDS = 2.0; // Per collection block
+    private static final double COLLECT_NUDGE_INCHES = 8.0;
+    private static final double COLLECT_NUDGE_TIMEOUT = 2.0; // Per movement
+    private static final double COLLECT_TIMEOUT = 8.0;
+    private static final double COLLECT_POSITION_TOLERANCE = 2.0;
+    private static final double COLLECT_HEADING_TOLERANCE = 5.0;
+    private String arrivalResult = "Pending";
+    private String block1Result = "Pending";
+    private String forwardResult = "Pending";
+    private String backwardResult = "Pending";
+    private String block2Result = "Pending";
+    private static final double AUTO_LIMIT = 29;
+    private static final double PARK_HOLD_END = 27.0;
     private final ElapsedTime autoTimer = new ElapsedTime();
 
     @Override public void runOpMode() {
@@ -242,7 +250,7 @@ public class ShootCollectShootPark extends LinearOpMode {
         Path secondShootPath = toShoot();
         Path directionPath = shootDirection();
         Path parkPath = toPark();
-        telemetry.addLine("Robot A: Shoot Collect Shoot Park ready");
+        telemetry.addLine("Robot A: Shoot Collect Shoot Park V2 - 8-inch Nudge Enabled");
         telemetry.addData("Start pose", shoot);
         telemetry.update();
         waitForStart();
@@ -271,26 +279,63 @@ public class ShootCollectShootPark extends LinearOpMode {
         stopMechanisms();
         if (!active()) return;
         setIntake(true);
-        boolean collected = followPath(collectPath, collect, COLLECT_TIMEOUT, "Collect");
+        boolean collected = followCollectPath(collectPath);
+        arrivalResult = collected ? "Reached" : "Timed out / stopped";
         if (!active()) return;
         if (collected) {
-            // Hold the collection pose and keep all intake mechanisms running.
-            follower.hold(collect);
-            ElapsedTime collectTimer = new ElapsedTime();
-            while (active() && collectTimer.seconds() < COLLECT_SECONDS) {
-                follower.update();
-                telemetry.addData("Collection seconds", collectTimer.seconds());
-                Pose actual = pedroLocalizer.pose();
-                telemetry.addData("Collection target", collect);
-                telemetry.addData("Collection error (in)", Math.hypot(actual.x() - collect.x(), actual.y() - collect.y()));
-                telemetry.addData("Collection heading error (deg)", Math.toDegrees(Math.atan2(Math.sin(actual.heading() - collect.heading()), Math.cos(actual.heading() - collect.heading()))));
-                report("Collect pollen at target");
+            block1Result = "Running";
+            holdAndCollect(collect, "Collect block 1");
+            block1Result = active() ? "Complete" : "Interrupted";
+            if (!active()) return;
+
+            // Pedro heading is in radians; forward is along the robot's heading.
+            // Keep the collection heading unchanged during both movements.
+            follower.stop();
+            follower.update();
+            double heading = collect.heading();
+            Pose forward = poseFactory.of(
+                    collect.x() + COLLECT_NUDGE_INCHES * Math.cos(heading),
+                    collect.y() + COLLECT_NUDGE_INCHES * Math.sin(heading),
+                    Math.toDegrees(heading));
+            Pose current = pedroLocalizer.pose();
+            Path forwardPath = Paths.curve(current, midpoint(current, forward), forward).linear(current, forward);
+            forwardResult = "Running";
+            boolean forwardReached = followPath(forwardPath, forward,
+                    COLLECT_NUDGE_TIMEOUT, "Collect forward 8 inches");
+            forwardResult = forwardReached ? "Reached" : "Timed out / stopped";
+            if (!active()) return;
+
+            // Return to the original collect pose, even if forward motion timed out.
+            follower.stop();
+            follower.update();
+            current = pedroLocalizer.pose();
+            Path backwardPath = Paths.curve(current, midpoint(current, collect), collect).linear(current, collect);
+            backwardResult = "Running";
+            boolean returned = followPath(backwardPath, collect,
+                    COLLECT_NUDGE_TIMEOUT, "Collect backward 8 inches");
+            backwardResult = returned ? "Reached" : "Timed out / stopped";
+            if (!active()) return;
+            if (!forwardReached) report("Collection forward movement timed out");
+            follower.stop();
+            block2Result = "Running";
+            if (returned) {
+                holdAndCollect(collect, "Collect block 2");
+            } else {
+                // Keep collecting while holding the measured pose.
+                holdAndCollect(pedroLocalizer.pose(), "Collect block 2 at actual pose");
+                collected = false; // Reuse existing hive recovery path.
             }
+            block2Result = active() ? "Complete" : "Interrupted";
         } else {
+            block1Result = forwardResult = backwardResult = block2Result = "Skipped";
             report("Collection timeout: skip wait and proceed to hive");
         }
         setIntake(false);
         if (!active()) return;
+
+        // Release collection hold before traveling to Hive.
+        follower.stop();
+        follower.update();
 
         // If collection timed out, skip stationary collection and start
         // the next segment from the measured pose, as in the earlier strategy.
@@ -315,6 +360,21 @@ public class ShootCollectShootPark extends LinearOpMode {
         }
         report("Complete");
         } finally { stopEverything(); }
+    }
+
+    private Pose midpoint(Pose start, Pose end) {
+        return poseFactory.of((start.x() + end.x()) / 2.0,
+                (start.y() + end.y()) / 2.0, Math.toDegrees(end.heading()));
+    }
+
+    private void holdAndCollect(Pose target, String state) {
+        follower.hold(target);
+        ElapsedTime collectTimer = new ElapsedTime();
+        while (active() && collectTimer.seconds() < COLLECT_SECONDS) {
+            follower.update();
+            telemetry.addData("Collection seconds", collectTimer.seconds());
+            report(state);
+        }
     }
 
     private void shootAt(Pose target, double seconds, double deadline, String stage) {
@@ -349,12 +409,40 @@ public class ShootCollectShootPark extends LinearOpMode {
                 && Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle))) <= Math.toRadians(3);
     }
 
+    // Collection arrival is based on measured pose, not parametric completion.
+    private boolean followCollectPath(Path path) {
+        if (!active()) return false;
+        follower.follow(path);
+        ElapsedTime timer = new ElapsedTime();
+        while (active() && timer.seconds() < COLLECT_TIMEOUT) {
+            follower.update();
+            Pose actual = pedroLocalizer.pose();
+            double distance = Math.hypot(actual.x() - collect.x(), actual.y() - collect.y());
+            double angle = actual.heading() - collect.heading();
+            double headingError = Math.abs(Math.toDegrees(Math.atan2(Math.sin(angle), Math.cos(angle))));
+            telemetry.addData("Collect position error (in)", distance);
+            telemetry.addData("Collect heading error (deg)", headingError);
+            telemetry.addData("Pedro parametric end", follower.atParametricEnd());
+            if (distance <= COLLECT_POSITION_TOLERANCE && headingError <= COLLECT_HEADING_TOLERANCE) {
+                follower.stop();
+                return true;
+            }
+            report("Collect");
+        }
+        follower.stop();
+        return false;
+    }
+
     private boolean followPath(Path path, Pose end, double timeout, String state) {
         if (!active()) return false;
         follower.follow(path);
         ElapsedTime timer = new ElapsedTime();
         while (active() && timer.seconds() < timeout) {
             follower.update();
+            Pose actual = pedroLocalizer.pose();
+            telemetry.addData("Path target", end);
+            telemetry.addData("Path position error (in)", Math.hypot(actual.x()-end.x(), actual.y()-end.y()));
+            telemetry.addData("Pedro parametric end", follower.atParametricEnd());
             report(state);
             if (follower.atParametricEnd() && aligned(end)) return true;
         }
@@ -364,6 +452,11 @@ public class ShootCollectShootPark extends LinearOpMode {
 
     private void report(String state) {
         telemetry.addData("State", state);
+        telemetry.addData("Collect arrival", arrivalResult);
+        telemetry.addData("Block 1", block1Result);
+        telemetry.addData("Forward 8in", forwardResult);
+        telemetry.addData("Backward 8in", backwardResult);
+        telemetry.addData("Block 2", block2Result);
         telemetry.addData("Pose", pedroLocalizer.pose());
         telemetry.addData("Auto seconds", autoTimer.seconds());
         telemetry.update();
