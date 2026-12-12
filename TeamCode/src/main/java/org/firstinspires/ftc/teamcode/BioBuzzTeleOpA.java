@@ -216,7 +216,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 DcMotor.ZeroPowerBehavior.BRAKE);
 
         outtake.setZeroPowerBehavior(
-                DcMotor.ZeroPowerBehavior.FLOAT);
+                DcMotor.ZeroPowerBehavior.BRAKE);
 
         // ------------------------------------------
         // MOTOR MODES
@@ -465,7 +465,11 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                                 * OUTTAKE_TICKS_PER_REV
                                 / 60.0;
 
-                outtake.setVelocity(requestedTicksPerSecond);
+                if (commandedRPM > 0.0) {
+                    outtake.setVelocity(requestedTicksPerSecond);
+                } else {
+                    outtake.setPower(0.0);
+                }
 
                 // Transfer power is commanded below, only
                 // after checking measured flywheel speed.
@@ -561,7 +565,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // commanded to run at a positive RPM.
                 //
                 // Turning outtake OFF turns its LED OFF,
-                // even while the flywheel coasts to a stop.
+                // even while the flywheel brakes to a stop.
                 boolean outtakeRunning =
                         commandedRPM > 0.0;
 
@@ -796,7 +800,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         leftIntakeServo.setPower(0.0);
         rightIntakeServo.setPower(0.0);
         transfer.setPower(0.0);
-        outtake.setVelocity(0.0);
+        outtake.setPower(0.0);
 
         // Turn OFF all three RGB indicators at init and stop.
         intakeLED.setPosition(LED_OFF);
