@@ -127,8 +127,15 @@ public class ShootCollectPark extends LinearOpMode {
     private String forwardResult = "Pending";
     private String backwardResult = "Pending";
     private String block2Result = "Pending";
-    private static final double AUTO_LIMIT = 29;
-    private static final double PARK_HOLD_END = 27.0;
+    // Same end time as every other Robot A auto.
+    private static final double END_SECONDS = 28.0;
+
+    // Shot aiming: feed only when within 1 in / 3 deg of the shot pose.
+    // If the flywheel has been ready this long and the robot still is not
+    // that close, accept the looser tolerance so the shot is not wasted.
+    private static final double SHOT_ALIGN_GRACE_SECONDS = 1.0;
+    private static final double SHOT_LOOSE_INCHES = 2.0;
+    private static final double SHOT_LOOSE_DEGREES = 6.0;
     private final ElapsedTime autoTimer = new ElapsedTime();
 
     @Override public void runOpMode() {
@@ -251,11 +258,13 @@ public class ShootCollectPark extends LinearOpMode {
         outtakeLED.setPosition(LED_RED);
         shotTimer.reset();
         follower.hold(shoot);
+        double readySince = -1.0;
         while (active() && shotTimer.seconds() < SHOOT_SECONDS) {
             follower.update();
             double rpm = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
             boolean ready = Math.abs(rpm - START_RPM) <= FLYWHEEL_READY_TOLERANCE_RPM;
-            boolean feed = ready && aligned(shoot);
+            if (ready && readySince < 0) readySince = shotTimer.seconds();
+            boolean feed = ready && inShotPosition(shoot, shotTimer, readySince);
             transfer.setPower(feed ? TRANSFER_POWER : 0.0);
             transferLED.setPosition(feed ? LED_GREEN : LED_OFF);
             telemetry.addData("RPM", rpm);
@@ -329,13 +338,23 @@ public class ShootCollectPark extends LinearOpMode {
             Pose current = pedroLocalizer.pose();
             parkPath = Paths.curve(current, parkControl1, park).linear(current, park);
         }
-        if (!followPath(parkPath, park, 12.0, "Park")) return;
-        // Hold only after the parking endpoint is confirmed.
-        if (active() && autoTimer.seconds() < PARK_HOLD_END && aligned(park)) {
+        // If the planned park path fails, retry once in a straight line
+        // from the measured pose instead of giving up on the park.
+        boolean parked = followPath(parkPath, park, 12.0, "Park");
+        if (!parked && active()) {
+            follower.stop();
+            follower.update();
+            Pose current = pedroLocalizer.pose();
+            Path direct = Paths.line(current, park).linear(current, park);
+            parked = followPath(direct, park, 12.0, "Fallback park (straight line)");
+        }
+        // Hold at the parking pose until the end of auto. Even if parking
+        // was not confirmed, Hold keeps pulling the robot toward it.
+        if (active()) {
             follower.hold(park);
-            while (active() && autoTimer.seconds() < PARK_HOLD_END) {
+            while (active()) {
                 follower.update();
-                report("Final parking hold");
+                report(parked ? "Final parking hold" : "Holding toward park (not confirmed)");
             }
         }
         report("Complete");
@@ -357,13 +376,26 @@ public class ShootCollectPark extends LinearOpMode {
         }
     }
 
-    private boolean active() { return opModeIsActive() && autoTimer.seconds() < AUTO_LIMIT; }
+    private boolean active() { return opModeIsActive() && autoTimer.seconds() < END_SECONDS; }
 
     private boolean aligned(Pose target) {
+        return alignedWithin(target, 1.0, 3.0);
+    }
+
+    private boolean alignedWithin(Pose target, double inches, double degrees) {
         Pose actual = pedroLocalizer.pose();
         double angle = actual.heading() - target.heading();
-        return Math.hypot(actual.x()-target.x(), actual.y()-target.y()) <= 1.0
-                && Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle))) <= Math.toRadians(3);
+        return Math.hypot(actual.x()-target.x(), actual.y()-target.y()) <= inches
+                && Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle))) <= Math.toRadians(degrees);
+    }
+
+    // Strict 1 in / 3 deg first. Once the flywheel has been ready for
+    // SHOT_ALIGN_GRACE_SECONDS, accept the looser tolerance instead.
+    private boolean inShotPosition(Pose target, ElapsedTime shotTimer, double readySince) {
+        if (aligned(target)) return true;
+        boolean graceOver = readySince >= 0
+                && shotTimer.seconds() - readySince >= SHOT_ALIGN_GRACE_SECONDS;
+        return graceOver && alignedWithin(target, SHOT_LOOSE_INCHES, SHOT_LOOSE_DEGREES);
     }
 
     // Collection arrival is based on measured pose, not parametric completion.

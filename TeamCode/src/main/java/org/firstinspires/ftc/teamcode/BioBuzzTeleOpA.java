@@ -4,6 +4,7 @@ import com.pedropathing.follower.Follower;
 import com.pedropathing.math.Pose;
 import com.pedropathing.revhub.localizers.PinpointLocalizer;
 import org.firstinspires.ftc.teamcode.pedro.AConstants;
+import com.qualcomm.hardware.lynx.LynxModule;
 import com.qualcomm.robotcore.eventloop.opmode.LinearOpMode;
 import com.qualcomm.robotcore.eventloop.opmode.TeleOp;
 import com.qualcomm.robotcore.hardware.CRServo;
@@ -16,6 +17,8 @@ import com.qualcomm.robotcore.hardware.PwmControl;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
 import com.qualcomm.robotcore.util.Range;
+
+import java.util.List;
 
 @TeleOp(name = "BioBuzz TeleOp A", group = "BioBuzz")
 public class BioBuzzTeleOpA extends LinearOpMode {
@@ -77,6 +80,14 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     // a neutral (stop) pulse of 1500 us.
     private static final double AXON_MIN_PWM = 500.0;
     private static final double AXON_MAX_PWM = 2500.0;
+
+    // Pedro Hold is cancelled as soon as any drive stick moves past
+    // this amount, so the driver can never be "stuck" in Hold.
+    private static final double HOLD_CANCEL_DEADBAND = 0.10;
+
+    // false = short match telemetry (faster loop).
+    // true  = full flywheel tuning / configuration telemetry.
+    private static final boolean DEBUG_TELEMETRY = false;
 
     // Change this direction if the transfer runs backward.
     private static final DcMotorSimple.Direction TRANSFER_DIRECTION =
@@ -275,6 +286,18 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         transferLED = hardwareMap.get(Servo.class, "transferLED");
 
         // ------------------------------------------
+        // BULK READS
+        // ------------------------------------------
+
+        // Read all motor encoders/velocities from each hub in one
+        // command per loop instead of one command per call.
+        // MANUAL mode: the cache is cleared at the top of every loop.
+        List<LynxModule> hubs = hardwareMap.getAll(LynxModule.class);
+        for (LynxModule hub : hubs) {
+            hub.setBulkCachingMode(LynxModule.BulkCachingMode.MANUAL);
+        }
+
+        // ------------------------------------------
         // OUTTAKE MOTOR CONFIGURATION OVERRIDE
         // ------------------------------------------
 
@@ -384,6 +407,11 @@ public class BioBuzzTeleOpA extends LinearOpMode {
             PIDFCoefficients active = WheelProfile.apply(outtake, trial);
             final FeedInterlock feedInterlock = new FeedInterlock();
             while (opModeIsActive()) {
+
+                // Fresh bulk-read data for this loop.
+                for (LynxModule hub : hubs) {
+                    hub.clearBulkCache();
+                }
 
                 // ==================================
                 // DRIVE
@@ -602,6 +630,18 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     }
                 }
                 lastY = y;
+
+                // Any drive stick movement cancels Pedro Hold right away
+                // and gives the drivetrain back to the driver this loop.
+                boolean sticksMoved =
+                        Math.abs(forward) > HOLD_CANCEL_DEADBAND
+                                || Math.abs(strafe) > HOLD_CANCEL_DEADBAND
+                                || Math.abs(turn) > HOLD_CANCEL_DEADBAND;
+                if (holdActive && sticksMoved) {
+                    holdActive = false;
+                    configureManualDrive();
+                }
+
                 if (holdActive) {
                     follower.update();
                 } else {
@@ -650,164 +690,179 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // TELEMETRY
                 // ==================================
 
-                telemetry.addData("Flywheel test", trial ? "PIDF trial" : "Legacy baseline");
-                telemetry.addData("Hub P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
-                        active.p, active.i, active.d, active.f);
-                telemetry.addData("Feed command / initial wait", "%.3f s / %.3f s",
-                        timing.run, timing.initial);
-                telemetry.addData("Paused low / high RPM", "%.3f s / %.3f s",
-                        timing.low, timing.high);
-                telemetry.addData("Pauses / longest / min RPM", "%d / %.3f s / %.0f",
-                        timing.pauses, timing.worst, timing.minRpm());
-                telemetry.addData("Peak RPM / request time", "%.0f / %.3f s",
-                        timing.maxRpm(), timing.elapsed());
-
-                telemetry.addData(
-                        "Intake", outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
-                telemetry.addData("Left Intake Servo",
-                        outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
-                telemetry.addData("Right Intake Servo",
-                        outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
-
-                telemetry.addData(
-                        "Transfer",
-                        transferReversing ? "REVERSING"
-                                : transferRunning
-                                  ? "RUNNING"
-                                  : transferOn
-                                    ? "WAITING FOR SPEED"
-                                    : "OFF"
-                );
-
-                telemetry.addData(
-                        "Transfer requested",
-                        transferOn ? "YES" : "NO"
-                );
-
-                telemetry.addData(
-                        "Outtake",
-                        outtakeRunning ? "ON" : "OFF"
-                );
-
-                telemetry.addLine("--- RGB INDICATOR LIGHTS ---");
-
-                telemetry.addData(
-                        "Intake LED command",
-                        intakeOn ? "BLUE" : "OFF"
-                );
-
-                telemetry.addData(
-                        "Transfer LED command",
-                        (transferRunning || transferReversing) ? "GREEN" : "OFF"
-                );
-
-                telemetry.addData(
-                        "Outtake LED command",
-                        outtakeRunning ? "RED" : "OFF"
-                );
-
-                telemetry.addData("Selected robot profile", "Robot-A");
-                telemetry.addData("Pedro constants", "AConstants");
+                // Short match telemetry: only what the driver needs.
                 telemetry.addData("Pedro Hold", holdActive ? "ACTIVE (ON)" : "MANUAL (OFF)");
-                telemetry.addData("Pose", pedroLocalizer.pose());
-                if (holdActive) telemetry.addData("Hold target", holdPose);
+                telemetry.addData("Flywheel", "%.0f / %.0f RPM  %s",
+                        actualRPM, targetRPM,
+                        feedInterlock.ready ? "READY" : outtakeRunning ? "SPINNING UP" : "OFF");
+                telemetry.addData("Transfer",
+                        transferReversing ? "REVERSING"
+                                : transferRunning ? "RUNNING"
+                                : transferOn ? "WAITING FOR SPEED" : "OFF");
+                telemetry.addData("Intake", outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
 
-                telemetry.addLine("--- OUTTAKE ---");
+                // Full tuning / configuration telemetry. Set DEBUG_TELEMETRY
+                // to true while tuning; it slows the loop in a match.
+                if (DEBUG_TELEMETRY) {
+                    telemetry.addData("Flywheel test", trial ? "PIDF trial" : "Legacy baseline");
+                    telemetry.addData("Hub P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
+                            active.p, active.i, active.d, active.f);
+                    telemetry.addData("Feed command / initial wait", "%.3f s / %.3f s",
+                            timing.run, timing.initial);
+                    telemetry.addData("Paused low / high RPM", "%.3f s / %.3f s",
+                            timing.low, timing.high);
+                    telemetry.addData("Pauses / longest / min RPM", "%d / %.3f s / %.0f",
+                            timing.pauses, timing.worst, timing.minRpm());
+                    telemetry.addData("Peak RPM / request time", "%.0f / %.3f s",
+                            timing.maxRpm(), timing.elapsed());
 
-                telemetry.addData(
-                        "Flywheel ready",
-                        feedInterlock.ready ? "YES" : "NO"
-                );
+                    telemetry.addData(
+                            "Intake", outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                    telemetry.addData("Left Intake Servo",
+                            outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                    telemetry.addData("Right Intake Servo",
+                            outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
 
-                telemetry.addData(
-                        "Tolerance used this loop",
-                        "+/- %.0f RPM",
-                        feedInterlock.toleranceRPM
-                );
+                    telemetry.addData(
+                            "Transfer",
+                            transferReversing ? "REVERSING"
+                                    : transferRunning
+                                      ? "RUNNING"
+                                      : transferOn
+                                        ? "WAITING FOR SPEED"
+                                        : "OFF"
+                    );
 
-                telemetry.addData(
-                        "Target RPM",
-                        "%.0f",
-                        targetRPM
-                );
+                    telemetry.addData(
+                            "Transfer requested",
+                            transferOn ? "YES" : "NO"
+                    );
 
-                telemetry.addData(
-                        "Commanded RPM",
-                        "%.0f",
-                        commandedRPM
-                );
+                    telemetry.addData(
+                            "Outtake",
+                            outtakeRunning ? "ON" : "OFF"
+                    );
 
-                telemetry.addData(
-                        "Actual RPM",
-                        "%.0f",
-                        actualRPM
-                );
+                    telemetry.addLine("--- RGB INDICATOR LIGHTS ---");
 
-                telemetry.addData(
-                        "Actual SIGNED RPM",
-                        "%.0f",
-                        signedActualRPM
-                );
+                    telemetry.addData(
+                            "Intake LED command",
+                            intakeOn ? "BLUE" : "OFF"
+                    );
 
-                telemetry.addData(
-                        "Signed RPM error",
-                        "%.0f",
-                        signedRPMError
-                );
+                    telemetry.addData(
+                            "Transfer LED command",
+                            (transferRunning || transferReversing) ? "GREEN" : "OFF"
+                    );
 
-                telemetry.addData(
-                        "Requested ticks/sec",
-                        "%.1f",
-                        requestedTicksPerSecond
-                );
+                    telemetry.addData(
+                            "Outtake LED command",
+                            outtakeRunning ? "RED" : "OFF"
+                    );
 
-                telemetry.addData(
-                        "Measured SIGNED ticks/sec",
-                        "%.1f",
-                        actualTicksPerSecond
-                );
+                    telemetry.addData("Selected robot profile", "Robot-A");
+                    telemetry.addData("Pedro constants", "AConstants");
+                    telemetry.addData("Pedro Hold", holdActive ? "ACTIVE (ON)" : "MANUAL (OFF)");
+                    telemetry.addData("Pose", pedroLocalizer.pose());
+                    if (holdActive) telemetry.addData("Hold target", holdPose);
 
-                telemetry.addData(
-                        "Encoder position",
-                        outtake.getCurrentPosition()
-                );
+                    telemetry.addLine("--- OUTTAKE ---");
 
-                telemetry.addLine("--- CONFIGURATION ---");
+                    telemetry.addData(
+                            "Flywheel ready",
+                            feedInterlock.ready ? "YES" : "NO"
+                    );
 
-                telemetry.addData(
-                        "Motor mode",
-                        outtake.getMode()
-                );
+                    telemetry.addData(
+                            "Tolerance used this loop",
+                            "+/- %.0f RPM",
+                            feedInterlock.toleranceRPM
+                    );
 
-                telemetry.addData(
-                        "Motor direction",
-                        outtake.getDirection()
-                );
+                    telemetry.addData(
+                            "Target RPM",
+                            "%.0f",
+                            targetRPM
+                    );
 
-                telemetry.addData(
-                        "Configured ticks/rev",
-                        "%.2f",
-                        outtake.getMotorType().getTicksPerRev()
-                );
+                    telemetry.addData(
+                            "Commanded RPM",
+                            "%.0f",
+                            commandedRPM
+                    );
 
-                telemetry.addData(
-                        "Configured gearing",
-                        "%.2f",
-                        outtake.getMotorType().getGearing()
-                );
+                    telemetry.addData(
+                            "Actual RPM",
+                            "%.0f",
+                            actualRPM
+                    );
 
-                telemetry.addData(
-                        "Configured maximum RPM",
-                        "%.0f",
-                        outtake.getMotorType().getMaxRPM()
-                );
+                    telemetry.addData(
+                            "Actual SIGNED RPM",
+                            "%.0f",
+                            signedActualRPM
+                    );
 
-                telemetry.addData(
-                        "Velocity PIDF",
-                        outtake.getPIDFCoefficients(
-                                DcMotor.RunMode.RUN_USING_ENCODER
-                        )
-                );
+                    telemetry.addData(
+                            "Signed RPM error",
+                            "%.0f",
+                            signedRPMError
+                    );
+
+                    telemetry.addData(
+                            "Requested ticks/sec",
+                            "%.1f",
+                            requestedTicksPerSecond
+                    );
+
+                    telemetry.addData(
+                            "Measured SIGNED ticks/sec",
+                            "%.1f",
+                            actualTicksPerSecond
+                    );
+
+                    telemetry.addData(
+                            "Encoder position",
+                            outtake.getCurrentPosition()
+                    );
+
+                    telemetry.addLine("--- CONFIGURATION ---");
+
+                    telemetry.addData(
+                            "Motor mode",
+                            outtake.getMode()
+                    );
+
+                    telemetry.addData(
+                            "Motor direction",
+                            outtake.getDirection()
+                    );
+
+                    telemetry.addData(
+                            "Configured ticks/rev",
+                            "%.2f",
+                            outtake.getMotorType().getTicksPerRev()
+                    );
+
+                    telemetry.addData(
+                            "Configured gearing",
+                            "%.2f",
+                            outtake.getMotorType().getGearing()
+                    );
+
+                    telemetry.addData(
+                            "Configured maximum RPM",
+                            "%.0f",
+                            outtake.getMotorType().getMaxRPM()
+                    );
+
+                    telemetry.addData(
+                            "Velocity PIDF",
+                            outtake.getPIDFCoefficients(
+                                    DcMotor.RunMode.RUN_USING_ENCODER
+                            )
+                    );
+                }
 
                 telemetry.update();
                 idle();

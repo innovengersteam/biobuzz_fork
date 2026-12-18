@@ -73,20 +73,33 @@ public class WaitShootPark extends LinearOpMode {
                 idle();
             }
             // Step 2: Follow both approach segments in order.
-            if (!runPath(forward(), forward, "Move forward")) return;
-            if (!runPath(toShoot(), toShoot, "Move to shooting pose")) return;
+            boolean atShootPose = runPath(forward(), forward, "Move forward")
+                    && runPath(toShoot(), toShoot, "Move to shooting pose");
 
             // Step 3: Shoot stationary for eight seconds, including spin-up.
-            shoot();
-            // Step 4: Park, with all mechanisms off.
-            if (!runPath(toPark(), toPark, "Move to parking pose")) return;
+            // If the approach failed, skip the shot but still go park.
+            if (atShootPose) {
+                shoot();
+            } else {
+                report("Approach failed - skipping shot, going to park");
+            }
+            if (!active()) return;
 
-            // Step 5: Hold only after parking is confirmed.
-            if (active() && atPose(toPark)) {
+            // Step 4: Park, with all mechanisms off. If the planned path
+            // fails, retry once in a straight line from where we are.
+            boolean parked = atShootPose
+                    ? parkWithFallback(toPark(), toPark)
+                    : parkWithFallback(null, toPark);
+
+            // Step 5: Hold at the parking pose until the end of auto.
+            // Even if parking was not confirmed, Hold keeps pulling
+            // the robot toward the parking pose.
+            if (active()) {
                 follower.hold(toPark);
                 while (active()) {
                     follower.update();
-                    report("Final parking hold");
+                    report(parked ? "Final parking hold"
+                            : "Holding toward park (not confirmed)");
                     idle();
                 }
             }
@@ -144,6 +157,9 @@ public class WaitShootPark extends LinearOpMode {
             outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
             outtake.setVelocity(TARGET_RPM * TICKS_PER_REV / 60.0);
             outtakeLED.setPosition(LED_RED);
+            // Hold the shooting pose with Pedro while shooting, like the
+            // other Robot A strategies, so bumps cannot move the robot.
+            follower.hold(toShoot);
             while (active() && shotTimer.seconds() < SHOOT_SECONDS) {
                 boolean ready = Math.abs(actualRPM() - TARGET_RPM) <= RPM_TOLERANCE;
                 transfer.setPower(ready ? TRANSFER_POWER : 0.0);
@@ -170,6 +186,18 @@ public class WaitShootPark extends LinearOpMode {
         boolean reached = active() && atPose(target);
         if (!reached) report(stage + " - endpoint not confirmed; stopping");
         return reached;
+    }
+
+    // Park using the planned path (if given). If it fails or there is no
+    // planned path, retry once with a straight line from the measured pose.
+    private boolean parkWithFallback(Path planned, Pose target) {
+        if (planned != null && runPath(planned, target, "Move to parking pose")) return true;
+        if (!active()) return false;
+        follower.stop();
+        follower.update();
+        Pose current = follower.pose();
+        Path direct = Paths.line(current, target).linear(current, target);
+        return runPath(direct, target, "Fallback park (straight line)");
     }
 
     private boolean atPose(Pose target) {

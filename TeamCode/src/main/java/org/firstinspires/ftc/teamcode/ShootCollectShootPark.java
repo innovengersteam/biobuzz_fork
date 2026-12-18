@@ -138,8 +138,15 @@ public class ShootCollectShootPark extends LinearOpMode {
     private String forwardResult = "Pending";
     private String backwardResult = "Pending";
     private String block2Result = "Pending";
-    private static final double AUTO_LIMIT = 29;
-    private static final double PARK_HOLD_END = 27.0;
+    // Same end time as every other Robot A auto.
+    private static final double END_SECONDS = 28.0;
+
+    // Shot aiming: feed only when within 1 in / 3 deg of the shot pose.
+    // If the flywheel has been ready this long and the robot still is not
+    // that close, accept the looser tolerance so the shot is not wasted.
+    private static final double SHOT_ALIGN_GRACE_SECONDS = 1.0;
+    private static final double SHOT_LOOSE_INCHES = 2.0;
+    private static final double SHOT_LOOSE_DEGREES = 6.0;
     private final ElapsedTime autoTimer = new ElapsedTime();
 
     @Override public void runOpMode() {
@@ -265,11 +272,13 @@ public class ShootCollectShootPark extends LinearOpMode {
         outtakeLED.setPosition(LED_RED);
         shotTimer.reset();
         follower.hold(shoot);
+        double readySince = -1.0;
         while (active() && shotTimer.seconds() < SHOOT_SECONDS) {
             follower.update();
             double rpm = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
             boolean ready = Math.abs(rpm - START_RPM) <= FLYWHEEL_READY_TOLERANCE_RPM;
-            boolean feed = ready && aligned(shoot);
+            if (ready && readySince < 0) readySince = shotTimer.seconds();
+            boolean feed = ready && inShotPosition(shoot, shotTimer, readySince);
             transfer.setPower(feed ? TRANSFER_POWER : 0.0);
             transferLED.setPosition(feed ? LED_GREEN : LED_OFF);
             telemetry.addData("RPM", rpm);
@@ -341,21 +350,41 @@ public class ShootCollectShootPark extends LinearOpMode {
         // the next segment from the measured pose, as in the earlier strategy.
         Pose current = pedroLocalizer.pose();
         if (!collected) hivePath = Paths.line(current, toHive).linear(current, toHive);
-        if (!followPath(hivePath, toHive, 9.0, "ToHive")) return;
-        if (!followPath(secondShootPath, toShoot, 9.0, "ToShoot")) return;
-        if (!followPath(directionPath, shootDirection, 5.0, "ShootDirection")) return;
+        // Travel to the second shot. These moves stop at the park deadline,
+        // so a slow or blocked move can never use up the parking time.
+        double parkDeadline = END_SECONDS - PARK_RESERVE_SECONDS;
+        boolean atSecondShot =
+                followPath(hivePath, toHive, 9.0, "ToHive", parkDeadline)
+                && followPath(secondShootPath, toShoot, 9.0, "ToShoot", parkDeadline)
+                && followPath(directionPath, shootDirection, 5.0, "ShootDirection", parkDeadline);
 
         // Second shot: up to eight seconds, including spin-up.
         // Reserve time for parking rather than waiting past the deadline.
-        shootAt(shootDirection, SECOND_SHOOT_SECONDS,
-                AUTO_LIMIT - PARK_RESERVE_SECONDS, "Second shot");
+        // If any travel move failed, skip the shot and go straight to park.
+        if (atSecondShot) {
+            shootAt(shootDirection, SECOND_SHOOT_SECONDS, parkDeadline, "Second shot");
+        } else {
+            report("Second-shot travel failed - skipping shot, going to park");
+        }
         if (!active()) return;
-        if (!followPath(parkPath, toPark, 12.0, "ToPark")) return;
-        if (active() && autoTimer.seconds() < PARK_HOLD_END && aligned(toPark)) {
+
+        // Park with the planned path when we are at the shot pose. Otherwise,
+        // or if that fails, retry once in a straight line from the measured pose.
+        boolean parked = atSecondShot && followPath(parkPath, toPark, 12.0, "ToPark");
+        if (!parked && active()) {
+            follower.stop();
+            follower.update();
+            Pose here = pedroLocalizer.pose();
+            Path direct = Paths.line(here, toPark).linear(here, toPark);
+            parked = followPath(direct, toPark, 12.0, "Fallback park (straight line)");
+        }
+        // Hold at the parking pose until the end of auto. Even if parking
+        // was not confirmed, Hold keeps pulling the robot toward it.
+        if (active()) {
             follower.hold(toPark);
-            while (active() && autoTimer.seconds() < PARK_HOLD_END) {
+            while (active()) {
                 follower.update();
-                report("Final parking hold");
+                report(parked ? "Final parking hold" : "Holding toward park (not confirmed)");
             }
         }
         report("Complete");
@@ -386,11 +415,13 @@ public class ShootCollectShootPark extends LinearOpMode {
             outtakeLED.setPosition(LED_RED);
             ElapsedTime timer = new ElapsedTime();
             follower.hold(target);
+            double readySince = -1.0;
             while (active() && timer.seconds() < seconds && autoTimer.seconds() < deadline) {
                 follower.update();
                 double rpm = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
                 boolean ready = Math.abs(rpm - START_RPM) <= FLYWHEEL_READY_TOLERANCE_RPM;
-                boolean feed = ready && aligned(target);
+                if (ready && readySince < 0) readySince = timer.seconds();
+                boolean feed = ready && inShotPosition(target, timer, readySince);
                 transfer.setPower(feed ? TRANSFER_POWER : 0.0);
                 transferLED.setPosition(feed ? LED_GREEN : LED_OFF);
                 telemetry.addData("RPM", rpm);
@@ -400,13 +431,26 @@ public class ShootCollectShootPark extends LinearOpMode {
         } finally { stopMechanisms(); }
     }
 
-    private boolean active() { return opModeIsActive() && autoTimer.seconds() < AUTO_LIMIT; }
+    private boolean active() { return opModeIsActive() && autoTimer.seconds() < END_SECONDS; }
 
     private boolean aligned(Pose target) {
+        return alignedWithin(target, 1.0, 3.0);
+    }
+
+    private boolean alignedWithin(Pose target, double inches, double degrees) {
         Pose actual = pedroLocalizer.pose();
         double angle = actual.heading() - target.heading();
-        return Math.hypot(actual.x()-target.x(), actual.y()-target.y()) <= 1.0
-                && Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle))) <= Math.toRadians(3);
+        return Math.hypot(actual.x()-target.x(), actual.y()-target.y()) <= inches
+                && Math.abs(Math.atan2(Math.sin(angle), Math.cos(angle))) <= Math.toRadians(degrees);
+    }
+
+    // Strict 1 in / 3 deg first. Once the flywheel has been ready for
+    // SHOT_ALIGN_GRACE_SECONDS, accept the looser tolerance instead.
+    private boolean inShotPosition(Pose target, ElapsedTime shotTimer, double readySince) {
+        if (aligned(target)) return true;
+        boolean graceOver = readySince >= 0
+                && shotTimer.seconds() - readySince >= SHOT_ALIGN_GRACE_SECONDS;
+        return graceOver && alignedWithin(target, SHOT_LOOSE_INCHES, SHOT_LOOSE_DEGREES);
     }
 
     // Collection arrival is based on measured pose, not parametric completion.
@@ -434,10 +478,16 @@ public class ShootCollectShootPark extends LinearOpMode {
     }
 
     private boolean followPath(Path path, Pose end, double timeout, String state) {
-        if (!active()) return false;
+        return followPath(path, end, timeout, state, END_SECONDS);
+    }
+
+    // Same as above, but also gives up once the auto clock reaches deadline.
+    private boolean followPath(Path path, Pose end, double timeout, String state,
+                               double deadline) {
+        if (!active() || autoTimer.seconds() >= deadline) return false;
         follower.follow(path);
         ElapsedTime timer = new ElapsedTime();
-        while (active() && timer.seconds() < timeout) {
+        while (active() && timer.seconds() < timeout && autoTimer.seconds() < deadline) {
             follower.update();
             Pose actual = pedroLocalizer.pose();
             telemetry.addData("Path target", end);
