@@ -10,6 +10,8 @@ import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
+import com.qualcomm.robotcore.hardware.MotorControlAlgorithm;
+import com.qualcomm.robotcore.hardware.PIDFCoefficients;
 import com.qualcomm.robotcore.hardware.PwmControl;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.configuration.typecontainers.MotorConfigurationType;
@@ -88,18 +90,61 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     private static final double LED_BLUE = 0.611;
     private static final double LED_OFF = 0.0;
 
-    private static final double START_RPM = 2700.0;
+    private static final double START_RPM = 2650.0;
     private static final double RPM_STEP = 50.0;
     private static final double MAX_RPM = 6000.0;
 
-    // Transfer may run only when measured flywheel speed
-    // is within this many RPM of the target.
-    private static final double FLYWHEEL_READY_TOLERANCE_RPM = 50.0;
+    // Require the tight band for every start and restart. Use the wider
+    // band only while continuously feeding at the same target RPM.
+    private static final double FEED_START_TOLERANCE_RPM = 50.0;
+    private static final double FEED_RUN_TOLERANCE_RPM = 150.0;
 
     // Converted goBILDA 1:1 outtake motor
     private static final double OUTTAKE_TICKS_PER_REV = 28.0;
     private static final double OUTTAKE_GEAR_RATIO = 1.0;
     private static final double OUTTAKE_RATED_RPM = 6000.0;
+
+    // Stock wheel experiment. Choose a profile during INIT. Gains are fixed during PLAY.
+    // Estimate F from 6000 RPM and 28 ticks/rev (2800 ticks/s). This is a starting
+    // estimate only. The loaded speed and battery voltage will affect the result.
+    private static final double TRIAL_P = 14.0;
+    private static final double TRIAL_I = 1.0;
+    private static final double TRIAL_D = 0.0;
+    private static final double TRIAL_F =
+            32767.0 / (OUTTAKE_RATED_RPM * OUTTAKE_TICKS_PER_REV / 60.0);
+
+    static final class WheelProfile {
+        // Use the SDK's legacy algorithm only to reproduce the recorded baseline.
+        @SuppressWarnings("deprecation")
+        static PIDFCoefficients gains(boolean trial) {
+            return trial
+                    ? new PIDFCoefficients(TRIAL_P, TRIAL_I, TRIAL_D, TRIAL_F,
+                            MotorControlAlgorithm.PIDF)
+                    : new PIDFCoefficients(10.0, 3.0, 0.0, 0.0,
+                            MotorControlAlgorithm.LegacyPID);
+        }
+
+        static boolean matches(PIDFCoefficients expected, PIDFCoefficients actual) {
+            // Allow for the hub's fixed-point coefficient rounding.
+            return actual != null && expected.algorithm == actual.algorithm
+                    && Math.abs(expected.p - actual.p) < 0.001
+                    && Math.abs(expected.i - actual.i) < 0.001
+                    && Math.abs(expected.d - actual.d) < 0.001
+                    && Math.abs(expected.f - actual.f) < 0.001;
+        }
+
+        static PIDFCoefficients apply(DcMotorEx motor, boolean trial) {
+            PIDFCoefficients wanted = gains(trial);
+            motor.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER, wanted);
+            PIDFCoefficients readback =
+                    motor.getPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER);
+            if (!matches(wanted, readback)) {
+                throw new IllegalStateException("Flywheel gains did not verify. Requested "
+                        + wanted + ", received " + readback);
+            }
+            return readback;
+        }
+    }
 
     // Change this in software if the shooting direction
     // needs reversing. Keep the corrected power wiring.
@@ -118,10 +163,81 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     private boolean lastY = false;
     private Pose holdPose;
 
+    static final class FeedInterlock {
+        private double lastCommandedRPM;
+        private boolean running;
+        private boolean ready;
+        private double toleranceRPM = FEED_START_TOLERANCE_RPM;
+
+        boolean update(boolean requested, boolean reversing,
+                       double commandedRPM, double measuredRPM) {
+            boolean continuing = running && requested && !reversing
+                    && commandedRPM == lastCommandedRPM;
+            toleranceRPM = continuing ? FEED_RUN_TOLERANCE_RPM
+                    : FEED_START_TOLERANCE_RPM;
+
+            // Reject stopped and reverse rotation even at very low setpoints.
+            ready = commandedRPM > 0.0 && measuredRPM > 0.0
+                    && Math.abs(commandedRPM - measuredRPM) <= toleranceRPM;
+            running = requested && !reversing && ready;
+            lastCommandedRPM = commandedRPM;
+            return running;
+        }
+    }
+
+    // Passive timing only. The previous command owns the interval up to this sample.
+    // Start a new trial on the next forward request. Cancel with LB to freeze results.
+    static final class TransferTiming {
+        private boolean requested, started, feeding;
+        private double lastTime, lastError, waitStart;
+        double initial, run, low, high, worst, minimum, maximum;
+        int pauses;
+
+        void update(double now, boolean request, boolean running,
+                    double rpm, double error) {
+            if (requested) {
+                double dt = Math.max(0, now - lastTime);
+                if (feeding) run += dt;
+                else if (!started) initial += dt;
+                else {
+                    if (lastError > 0) low += dt;
+                    else high += dt;
+                    worst = Math.max(worst, now - waitStart);
+                }
+            }
+            if (request && !requested) {
+                started = false;
+                initial = run = low = high = worst = 0;
+                pauses = 0;
+                minimum = Double.POSITIVE_INFINITY;
+                maximum = Double.NEGATIVE_INFINITY;
+            }
+            if (request && feeding && !running) {
+                ++pauses;
+                waitStart = now;
+            }
+            if (request && running) started = true;
+            if (request && started) {
+                minimum = Math.min(minimum, rpm);
+                maximum = Math.max(maximum, rpm);
+            }
+            requested = request;
+            feeding = request && running;
+            lastTime = now;
+            lastError = error;
+        }
+
+        double minRpm() { return started ? minimum : 0; }
+        double maxRpm() { return started ? maximum : 0; }
+        double elapsed() { return initial + run + low + high; }
+    }
+
+    private final TransferTiming timing = new TransferTiming();
+
     private boolean intakeOn = false;
 
     // This records the driver's transfer request.
-    // Actual transfer movement also requires flywheelReady.
+    // Forward transfer also requires the flywheel interlock to be ready.
     private boolean transferOn = false;
 
     private boolean outtakeOn = false;
@@ -232,7 +348,6 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // Restore closed-loop outtake velocity control.
         outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
 
-        // Keep existing PIDF coefficients unchanged.
         // Stop all mechanisms and turn OFF all LEDs.
         stopEverything();
 
@@ -247,61 +362,27 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // INITIAL TELEMETRY
         // ------------------------------------------
 
-        telemetry.addLine("=== BIOBUZZ TELEOP A READY ===");
-        telemetry.addLine("AXON MAX MK2: CR mode, 500-2500 us PWM");
-        telemetry.addLine("Left stick = Drive / Strafe");
-        telemetry.addLine("Right stick X = Turn");
-        telemetry.addLine("LT = Toggle intake motor and both intake servos");
-        telemetry.addLine("LB = Request / cancel transfer");
-        telemetry.addLine("X = Reverse transfer approximately 90 degrees");
-        telemetry.addLine("RT = Toggle outtake");
-        telemetry.addLine("D-pad Up/Down = +/- 50 RPM");
-        telemetry.addLine("Transfer waits for flywheel target speed.");
-        telemetry.addLine("Outtake OFF clears transfer request.");
-        telemetry.addLine("Outtake ON locks intake OFF.");
-        telemetry.addLine("RGB: intake BLUE, transfer GREEN, outtake RED.");
+        boolean trial = true;
+        while (opModeInInit()) {
+            if (gamepad1.dpad_left) trial = false;
+            else if (gamepad1.dpad_right) trial = true;
+            showInitTelemetry(trial);
+            sleep(50);
+        }
+        if (isStopRequested()) return;
 
-        telemetry.addData(
-                "Starting target RPM", "%.0f", targetRPM);
-
-        telemetry.addData(
-                "Flywheel ready tolerance",
-                "+/- %.0f RPM",
-                FLYWHEEL_READY_TOLERANCE_RPM
-        );
-
-        telemetry.addData(
-                "Outtake ticks/rev",
-                "%.2f",
-                outtake.getMotorType().getTicksPerRev()
-        );
-
-        telemetry.addData(
-                "Outtake gearing",
-                "%.2f",
-                outtake.getMotorType().getGearing()
-        );
-
-        telemetry.addData(
-                "Outtake rated RPM",
-                "%.0f",
-                outtake.getMotorType().getMaxRPM()
-        );
-
-        telemetry.addData("Selected robot profile", "Robot-A");
-        telemetry.addData("Pedro constants", "AConstants");
-        telemetry.addLine("Y press/release = Toggle Pedro Hold ON/OFF");
-        telemetry.addLine("Pedro Hold is independent of outtake.");
-        telemetry.addLine("Press PLAY to start.");
-        telemetry.update();
-
+        // Only change velocity gains after all motor setup, with the outtake stopped.
+        PIDFCoefficients original =
+                outtake.getPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER);
+        if (original == null || original.algorithm == null
+                || original.algorithm == MotorControlAlgorithm.Unknown
+                || !(original.p > 0 || original.i > 0 || original.d > 0 || original.f > 0)) {
+            throw new IllegalStateException("Cannot read existing flywheel gains. Check the hub.");
+        }
         try {
-            waitForStart();
-
-            if (isStopRequested()) {
-                return;
-            }
-
+            if (isStopRequested()) return;
+            PIDFCoefficients active = WheelProfile.apply(outtake, trial);
+            final FeedInterlock feedInterlock = new FeedInterlock();
             while (opModeIsActive()) {
 
                 // ==================================
@@ -497,19 +578,10 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // TRANSFER SPEED INTERLOCK
                 // ==================================
 
-                // Require the flywheel to be commanded ON
-                // with a positive target.
-                //
-                // Use signed RPM so reverse rotation cannot
-                // incorrectly satisfy the speed check.
-                //
-                // Example: for a 2500 RPM target and 50 RPM
-                // tolerance, flywheel is ready at 2450–2550 RPM.
-                boolean flywheelReady =
-                        outtakeOn
-                                && targetRPM > 0.0
-                                && Math.abs(signedRPMError)
-                                <= FLYWHEEL_READY_TOLERANCE_RPM;
+                // At 2700 RPM, start or resume at 2650–2750 RPM.
+                // Once running, continue through 2550–2850 RPM inclusive.
+                boolean transferRunning = feedInterlock.update(
+                        transferOn, transferReversing, commandedRPM, signedActualRPM);
 
                 // Exactly one drivetrain owner per loop: manual or Pedro.
                 // Toggle only on Y release, independent of outtake and RPM.
@@ -539,19 +611,13 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     rightRear.setPower(rr / max * DRIVE_SPEED);
                 }
 
-                // Transfer requires BOTH:
-                // 1. A transfer request from the driver.
-                // 2. Flywheel speed within target tolerance.
-                //
-                // If flywheel speed drops outside tolerance,
-                // pause transfer. Resume when speed recovers
-                // while the driver's request remains active.
-                boolean transferRunning =
-                        transferOn && flywheelReady && !transferReversing;
-
+                // Manual reverse still takes priority over forward feed.
                 transfer.setPower(
                         transferReversing ? TRANSFER_REVERSE_POWER
                                 : transferRunning ? TRANSFER_POWER : 0.0);
+
+                timing.update(getRuntime(), transferOn, transferRunning,
+                        signedActualRPM, signedRPMError);
 
                 // ==================================
                 // RGB INDICATOR LIGHTS
@@ -584,7 +650,17 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 // TELEMETRY
                 // ==================================
 
-                telemetry.addLine("=== BIOBUZZ TELEOP A ===");
+                telemetry.addData("Flywheel test", trial ? "PIDF trial" : "Legacy baseline");
+                telemetry.addData("Hub P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
+                        active.p, active.i, active.d, active.f);
+                telemetry.addData("Feed command / initial wait", "%.3f s / %.3f s",
+                        timing.run, timing.initial);
+                telemetry.addData("Paused low / high RPM", "%.3f s / %.3f s",
+                        timing.low, timing.high);
+                telemetry.addData("Pauses / longest / min RPM", "%d / %.3f s / %.0f",
+                        timing.pauses, timing.worst, timing.minRpm());
+                telemetry.addData("Peak RPM / request time", "%.0f / %.3f s",
+                        timing.maxRpm(), timing.elapsed());
 
                 telemetry.addData(
                         "Intake", outtakeOn ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
@@ -640,13 +716,13 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 telemetry.addData(
                         "Flywheel ready",
-                        flywheelReady ? "YES" : "NO"
+                        feedInterlock.ready ? "YES" : "NO"
                 );
 
                 telemetry.addData(
-                        "Ready tolerance",
+                        "Tolerance used this loop",
                         "+/- %.0f RPM",
-                        FLYWHEEL_READY_TOLERANCE_RPM
+                        feedInterlock.toleranceRPM
                 );
 
                 telemetry.addData(
@@ -739,7 +815,64 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
         } finally {
             stopEverything();
+            // Restore the algorithm and gains read at PLAY, including LegacyPID if used.
+            outtake.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER, original);
         }
+    }
+
+    private void showInitTelemetry(boolean trial) {
+        telemetry.addLine("=== BIOBUZZ TELEOP A / STOCK FLYWHEEL ===");
+        telemetry.addLine("INIT only: D-pad LEFT = baseline, RIGHT = trial");
+        telemetry.addData("Selected for PLAY", trial ? "PIDF trial" : "Legacy baseline");
+        PIDFCoefficients selected = WheelProfile.gains(trial);
+        telemetry.addData("P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
+                selected.p, selected.i, selected.d, selected.f);
+        telemetry.addLine("AXON MAX MK2: CR mode, 500-2500 us PWM");
+        telemetry.addLine("Left stick = Drive / Strafe");
+        telemetry.addLine("Right stick X = Turn");
+        telemetry.addLine("LT = Toggle intake motor and both intake servos");
+        telemetry.addLine("LB = Request / cancel transfer");
+        telemetry.addLine("X = Reverse transfer approximately 90 degrees");
+        telemetry.addLine("RT = Toggle outtake");
+        telemetry.addLine("D-pad Up/Down = +/- 50 RPM");
+        telemetry.addLine("Transfer waits for flywheel target speed.");
+        telemetry.addLine("Outtake OFF clears transfer request.");
+        telemetry.addLine("Outtake ON locks intake OFF.");
+        telemetry.addLine("RGB: intake BLUE, transfer GREEN, outtake RED.");
+
+        telemetry.addData(
+                "Starting target RPM", "%.0f", targetRPM);
+
+        telemetry.addData(
+                "Start or resume / keep feeding",
+                "+/- %.0f / +/- %.0f RPM",
+                FEED_START_TOLERANCE_RPM, FEED_RUN_TOLERANCE_RPM
+        );
+
+        telemetry.addData(
+                "Outtake ticks/rev",
+                "%.2f",
+                outtake.getMotorType().getTicksPerRev()
+        );
+
+        telemetry.addData(
+                "Outtake gearing",
+                "%.2f",
+                outtake.getMotorType().getGearing()
+        );
+
+        telemetry.addData(
+                "Outtake rated RPM",
+                "%.0f",
+                outtake.getMotorType().getMaxRPM()
+        );
+
+        telemetry.addData("Selected robot profile", "Robot-A");
+        telemetry.addData("Pedro constants", "AConstants");
+        telemetry.addLine("Y press/release = Toggle Pedro Hold ON/OFF");
+        telemetry.addLine("Pedro Hold is independent of outtake.");
+        telemetry.addLine("Press PLAY to start.");
+        telemetry.update();
     }
 
     // ==========================================
