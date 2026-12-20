@@ -1,5 +1,8 @@
 package org.firstinspires.ftc.teamcode;
 
+import android.content.Context;
+import android.content.SharedPreferences;
+
 import com.pedropathing.follower.Follower;
 import com.pedropathing.math.Pose;
 import com.pedropathing.revhub.localizers.PinpointLocalizer;
@@ -192,9 +195,89 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
-    // A successful calibration survives STOP / INIT in this Robot Controller process.
-    // Recalibrate after changing wheel hardware or restarting the Robot Controller.
-    private static volatile Fit sessionFit;
+    // Robot A, 28 ticks/rev, 1:1, two 82 mm steel plates. IMG_0040 showed
+    // 13.412 / 2.289 mV per RPM / 11.99 V (rounded Driver Station values).
+    // D uses only voltsPerRpm here. VoltageLoop still reads live battery voltage.
+    // Run empty-wheel CAL if the flywheel, motor, gearing or encoder changes.
+    static final class CalibrationStore {
+        static final Fit BASELINE_D = new Fit(13.412, 0.002289, 11.99);
+        private static final String PREFS = "BioBuzzTeleOpA_flywheel";
+        // Change this key when the mechanical setup or calibration method changes.
+        private static final String KEY = "robotA_28t_1to1_2x82mm_40_46_52_v1";
+        private final SharedPreferences prefs;
+        final Fit saved;
+        final String source;
+
+        static CalibrationStore open(Context context) {
+            SharedPreferences prefs;
+            try {
+                prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            } catch (RuntimeException error) {
+                prefs = null;
+            }
+            return new CalibrationStore(prefs);
+        }
+
+        CalibrationStore(SharedPreferences prefs) {
+            this.prefs = prefs;
+            String raw = null;
+            boolean readFailed = prefs == null;
+            if (prefs != null) {
+                try {
+                    raw = prefs.getString(KEY, null);
+                } catch (RuntimeException error) {
+                    readFailed = true;
+                }
+            }
+            saved = decode(raw);
+            source = saved != null ? "Saved CAL"
+                    : readFailed ? "Built-in D (storage unavailable)"
+                    : raw != null ? "Built-in D (invalid saved CAL)"
+                    : "Built-in D (paddle test)";
+        }
+
+        Fit forProfile(Profile profile) {
+            // C continues to require a real hub calibration.
+            return profile == Profile.D && saved == null ? BASELINE_D : saved;
+        }
+
+        // Recompute the fit using the same validation as a live CAL.
+        static Fit decode(String raw) {
+            if (raw == null || raw.length() > 256) return null;
+            String[] fields = raw.split(",", -1);
+            int n = Calibration.DUTY.length;
+            if (fields.length != 2 * n) return null;
+            double[] rpm = new double[n], volts = new double[n];
+            try {
+                for (int i = 0; i < n; i++) {
+                    rpm[i] = Double.parseDouble(fields[2 * i]);
+                    volts[i] = Double.parseDouble(fields[2 * i + 1]);
+                }
+            } catch (NumberFormatException error) {
+                return null;
+            }
+            return Fit.estimate(rpm, volts);
+        }
+
+        // Called once, with motor power already zero. An incomplete or failed
+        // calibration must never overwrite the previous good measurements.
+        boolean save(Calibration cal) {
+            if (prefs == null || cal.active || cal.result == null
+                    || cal.stage != Calibration.DUTY.length) return false;
+            StringBuilder data = new StringBuilder();
+            for (int i = 0; i < cal.stage; i++) {
+                if (i > 0) data.append(',');
+                data.append(cal.rpm[i]).append(',').append(cal.volts[i]);
+            }
+            String raw = data.toString();
+            if (decode(raw) == null) return false;
+            try {
+                return prefs.edit().putString(KEY, raw).commit();
+            } catch (RuntimeException error) {
+                return false;
+            }
+        }
+    }
 
     static final class Fit {
         final double hubF, voltsPerRpm, referenceVolts;
@@ -312,7 +395,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 stage++;
                 if (stage == DUTY.length) {
                     result = Fit.estimate(rpm, volts);
-                    return stop(result == null ? "Invalid fit. Check readings" : "Saved. STOP, then INIT for C or D");
+                    return stop(result == null ? "Invalid fit. Check readings" : "CAL complete");
                 }
                 since = now;
                 resetWindow();
@@ -846,7 +929,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 dips.deepest, dips.pending ? "recovering" : dips.interrupted ? "interrupted" : "");
     }
 
-    private void runCalibration(Battery battery, List<LynxModule> hubs, CoastMonitor coast) {
+    private void runCalibration(Battery battery, List<LynxModule> hubs, CoastMonitor coast,
+                                CalibrationStore store) {
+        boolean saveAttempted = false;
         Calibration cal = new Calibration();
         boolean armed = false;
         String note = "";
@@ -858,23 +943,25 @@ public class BioBuzzTeleOpA extends LinearOpMode {
             boolean moving = coast.update(now, rpm);
             boolean rt = gamepad1.right_trigger > 0.5;
             if (!rt) armed = true;
-            if (rt && armed) {
+            if (rt && armed && cal.result == null) {
                 armed = false;
                 note = "";
                 if (cal.active) cal.stop("Cancelled. Wait for stop before retry");
                 else if (moving) note = "Wait for the wheel to stop";
                 else if (!Battery.valid(battery.volts)) note = "Check voltage sensor";
-                else if (cal.result == null) {
-                    sessionFit = null;
-                    cal.begin(now);
-                }
+                else cal.begin(now);
             }
             double power = cal.step(now, rpm, battery.volts);
             if (isStopRequested()) break;
             outtake.setPower(power);
             outtakeLED.setPosition(power > 0 || moving ? LED_RED : LED_OFF);
             if (power == 0 && moving) telemetry.addLine("COASTING - wait for stop");
-            if (cal.result != null) sessionFit = cal.result;
+            if (cal.result != null && !saveAttempted) {
+                saveAttempted = true;
+                note = store.save(cal)
+                        ? "Saved across restarts. STOP, then INIT for C or D"
+                        : "CAL valid but storage failed. Check source at next INIT.";
+            }
             telemetry.addLine("CAL ONLY - keep empty. Drive, intake and transfer disabled.");
             telemetry.addData("Calibration", note.isEmpty() ? cal.status : note);
             telemetry.addData("Duty / RPM / voltage", "%.0f%% / %.0f / %.2f V",
@@ -1038,6 +1125,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // INITIAL TELEMETRY
         // ------------------------------------------
 
+        final CalibrationStore store = CalibrationStore.open(hardwareMap.appContext);
         InitMenu menu = new InitMenu();
         Tuning tuning = new Tuning();
         CoastMonitor coast = new CoastMonitor();
@@ -1053,13 +1141,13 @@ public class BioBuzzTeleOpA extends LinearOpMode {
             boolean moving = coast.update(getRuntime(), initRpm);
             outtakeLED.setPosition(moving ? LED_RED : LED_OFF);
             if (moving) telemetry.addData("COASTING", "%.0f RPM", initRpm);
-            showInitTelemetry(menu.choice, menu.full, sessionFit, tuning);
+            showInitTelemetry(menu.choice, menu.full, store, tuning);
             sleep(50);
         }
         if (isStopRequested()) return;
         final Profile profile = menu.choice;
         final boolean diagnostics = menu.full;
-        final Fit fit = sessionFit;
+        final Fit fit = store.forProfile(profile);
         if (profile.needsFit() && fit == null) {
             // Never silently substitute a different control profile at PLAY.
             while (opModeIsActive()) {
@@ -1101,7 +1189,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 return;
             }
             if (profile == Profile.CAL) {
-                runCalibration(battery, hubs, coast);
+                runCalibration(battery, hubs, coast, store);
                 return;
             }
             final VoltageLoop controller = new VoltageLoop(tuning);
@@ -1592,7 +1680,10 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     );
 
                     if (profile.usesHub()) telemetry.addData("Verified velocity PIDF", active);
-                    if (profile.needsFit()) showFit(fit);
+                    if (profile.needsFit()) {
+                        telemetry.addData("Calibration source", store.source);
+                        showFit(fit);
+                    }
                 }
 
                 telemetry.update();
@@ -1605,7 +1696,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
-    private void showInitTelemetry(Profile profile, boolean diagnostics, Fit fit, Tuning tuning) {
+    private void showInitTelemetry(Profile profile, boolean diagnostics, CalibrationStore store, Tuning tuning) {
+        Fit fit = store.forProfile(profile);
         telemetry.addLine("=== BIOBUZZ TELEOP A / INIT ===");
         telemetry.addData("Selected for PLAY", profile.label);
         telemetry.addLine("RB cycles A original / B no I / C fitted F / D Java");
@@ -1616,13 +1708,16 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     tuning.kp(), tuning.cutoff());
             telemetry.addLine("D INIT: Up/Down = Kp +/-0.0005. Hold LB + Up/Down = cutoff +/-25 RPM.");
         }
-        if (fit != null) showFit(fit);
+        if (fit != null) {
+            telemetry.addData("Calibration source", store.source);
+            showFit(fit);
+        }
         if (profile == Profile.CAL) {
             telemetry.addLine("NO POLLEN. Drive, intake and transfer disabled.");
             telemetry.addLine(String.format(java.util.Locale.US,
                     "PLAY, release RT, then tap RT for %.0f%% / %.0f%% / %.0f%%.",
                     Calibration.DUTY[0] * 100, Calibration.DUTY[1] * 100, Calibration.DUTY[2] * 100));
-            telemetry.addLine("RT cancels. After success STOP then INIT again.");
+            telemetry.addLine("RT cancels. Valid CAL persists across restarts. STOP then INIT after saving.");
             telemetry.update();
             return;
         }
