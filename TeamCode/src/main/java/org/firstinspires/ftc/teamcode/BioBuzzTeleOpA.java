@@ -14,8 +14,6 @@ import com.qualcomm.robotcore.hardware.CRServo;
 import com.qualcomm.robotcore.hardware.DcMotor;
 import com.qualcomm.robotcore.hardware.DcMotorEx;
 import com.qualcomm.robotcore.hardware.DcMotorSimple;
-import com.qualcomm.robotcore.hardware.MotorControlAlgorithm;
-import com.qualcomm.robotcore.hardware.PIDFCoefficients;
 import com.qualcomm.robotcore.hardware.PwmControl;
 import com.qualcomm.robotcore.hardware.Servo;
 import com.qualcomm.robotcore.hardware.VoltageSensor;
@@ -50,6 +48,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     // CONTROL HUB SERVO (AXON MAX MK2, continuous rotation mode)
     // Servo Port 1 = transfer
     private CRServo transfer;
+    private CRServo pusher;
+    private final PusherPower pusherPower = new PusherPower();
+    private GateControl gate;
 
     // Intake servos: use the configured hardware names on RobotA.
     private CRServo leftIntakeServo;
@@ -91,6 +92,10 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     // Change this direction if the transfer runs backward.
     private static final DcMotorSimple.Direction TRANSFER_DIRECTION =
             DcMotorSimple.Direction.REVERSE;
+    // Flip only this direction if the tubes move pollen away from the windmill.
+    private static final DcMotorSimple.Direction PUSHER_DIRECTION =
+            DcMotorSimple.Direction.REVERSE;
+
     // goBILDA RGB indicator (3118-0808-0002) color positions.
     // Explicitly use the REV servo PWM range of 600-2400 us.
     private static final double LED_MIN_PWM = 600.0;
@@ -100,54 +105,20 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     private static final double LED_BLUE = 0.611;
     private static final double LED_OFF = 0.0;
 
-    // 2400 and 2450 both scored 4/4 from the test spot (Dec 18). D-pad steps of 50 reach both.
+    // 2400 and 2450 both scored 4/4 from the test spot (Dec 18). D-pad steps of 25 reach both.
     private static final double START_RPM = 2400.0;
-    private static final double RPM_STEP = 50.0;
+    private static final double RPM_STEP = 25.0;
     private static final double MAX_RPM = 6000.0;
 
     // Require the tight band for every start and restart. Use the wider
     // band only while continuously feeding at the same target RPM.
-    private static final double FEED_START_TOLERANCE_RPM = 50.0;
+    private static final double FEED_START_TOLERANCE_RPM = 100.0;
     private static final double FEED_RUN_TOLERANCE_RPM = 150.0;
-
-    // End the transfer request automatically once this many shot dips are detected,
-    // Confirmation lags dip onset. An RPM dip does not prove a launch. Set to 0 to disable.
-    private static final int AUTO_STOP_SHOTS = 4;
 
     // Converted goBILDA 1:1 outtake motor
     private static final double OUTTAKE_TICKS_PER_REV = 28.0;
     private static final double OUTTAKE_GEAR_RATIO = 1.0;
     private static final double OUTTAKE_RATED_RPM = 6000.0;
-
-    // Hub PIDF profiles. Choose a profile during INIT. Gains are fixed during PLAY.
-    // Estimate F from 6000 RPM and 28 ticks/rev (2800 ticks/s). This is a starting
-    // estimate only. The loaded speed and battery voltage will affect the result.
-    private static final double TRIAL_P = 14.0;
-    private static final double TRIAL_I = 1.0;
-    private static final double TRIAL_D = 0.0;
-    private static final double TRIAL_F =
-            32767.0 / (OUTTAKE_RATED_RPM * OUTTAKE_TICKS_PER_REV / 60.0);
-
-    // All selections are latched at PLAY. Never change the velocity loop while spinning.
-    enum Profile {
-        A("A  Hub PIDF (original)", 50),
-        B("B  Hub PIDF (I = 0)", 50),
-        C("C  Hub calibrated F", 100),
-        D("D  Java voltage control", 100),
-        LEGACY("Legacy PID", 50),
-        CAL("CAL  Empty outtake only", 0);
-
-        final String label;
-        final double startBand;
-
-        Profile(String label, double startBand) {
-            this.label = label;
-            this.startBand = startBand;
-        }
-
-        boolean needsFit() { return this == C || this == D; }
-        boolean usesHub() { return this != D && this != CAL; }
-    }
 
     // Profile D only. Values are captured once on PLAY and reset on each new INIT.
     static final class Tuning {
@@ -158,12 +129,12 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         double kp() { return kpUnits / 10000.0; }
         int cutoff() { return cutoff; }
 
-        void update(Profile profile, boolean up, boolean down, boolean horizontal, boolean lb) {
+        void update(boolean up, boolean down, boolean horizontal, boolean lb) {
             if (!up && !down && !horizontal) {
                 neutral = true;
                 return;
             }
-            if (neutral && profile == Profile.D && !horizontal && up != down) {
+            if (neutral && !horizontal && up != down) {
                 int delta = up ? 1 : -1;
                 if (lb) cutoff = Math.max(75, Math.min(150, cutoff + delta * 25));
                 else kpUnits = Math.max(30, Math.min(100, kpUnits + delta * 5));
@@ -172,142 +143,69 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
-    static final class InitMenu {
-        Profile choice = Profile.D;
-        boolean full = true;
-        private boolean lastRB;
-
-        void update(boolean left, boolean right, boolean rb, boolean x, boolean a, boolean b) {
-            if (left) choice = Profile.LEGACY;
-            else if (right) choice = Profile.A;
-            else if (x) choice = Profile.CAL;
-            else if (rb && !lastRB) {
-                switch (choice) {
-                    case A: choice = Profile.B; break;
-                    case B: choice = Profile.C; break;
-                    case C: choice = Profile.D; break;
-                    default: choice = Profile.A;
-                }
-            }
-            lastRB = rb;
-            if (a) full = true;
-            else if (b) full = false;
-        }
-    }
-
-    // Robot A, 28 ticks/rev, 1:1, two 82 mm steel plates. IMG_0040 showed
-    // 13.412 / 2.289 mV per RPM / 11.99 V (rounded Driver Station values).
-    // D uses only voltsPerRpm here. VoltageLoop still reads live battery voltage.
-    // Run empty-wheel CAL if the flywheel, motor, gearing or encoder changes.
-    static final class CalibrationStore {
-        static final Fit BASELINE_D = new Fit(13.412, 0.002289, 11.99);
+    // Profile D uses volts per RPM from Robot A's two-plate flywheel.
+    // Read previously saved 40/46/52% measurements without running calibration.
+    static final class Fit {
         private static final String PREFS = "BioBuzzTeleOpA_flywheel";
-        // Change this key when the mechanical setup or calibration method changes.
         private static final String KEY = "robotA_28t_1to1_2x82mm_40_46_52_v1";
-        private final SharedPreferences prefs;
-        final Fit saved;
+        private static final double[] DUTY = {0.40, 0.46, 0.52};
+        private static final double MAX_CAL_RPM = 3250;
+        final double voltsPerRpm, referenceVolts;
         final String source;
 
-        static CalibrationStore open(Context context) {
-            SharedPreferences prefs;
+        private Fit(double voltsPerRpm, double referenceVolts, String source) {
+            this.voltsPerRpm = voltsPerRpm;
+            this.referenceVolts = referenceVolts;
+            this.source = source;
+        }
+
+        static Fit load(Context context) {
             try {
-                prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                SharedPreferences prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+                return fromSaved(prefs.getString(KEY, null));
             } catch (RuntimeException error) {
-                prefs = null;
+                return baseline("storage unavailable");
             }
-            return new CalibrationStore(prefs);
         }
 
-        CalibrationStore(SharedPreferences prefs) {
-            this.prefs = prefs;
-            String raw = null;
-            boolean readFailed = prefs == null;
-            if (prefs != null) {
-                try {
-                    raw = prefs.getString(KEY, null);
-                } catch (RuntimeException error) {
-                    readFailed = true;
-                }
-            }
-            saved = decode(raw);
-            source = saved != null ? "Saved CAL"
-                    : readFailed ? "Built-in D (storage unavailable)"
-                    : raw != null ? "Built-in D (invalid saved CAL)"
-                    : "Built-in D (paddle test)";
+        private static Fit baseline(String reason) {
+            return new Fit(0.002289, 11.99, "Built-in D (" + reason + ")");
         }
 
-        Fit forProfile(Profile profile) {
-            // C continues to require a real hub calibration.
-            return profile == Profile.D && saved == null ? BASELINE_D : saved;
+        static Fit fromSaved(String raw) {
+            if (raw == null) return baseline("paddle test");
+            Fit fit = decode(raw);
+            return fit != null ? fit : baseline("invalid saved CAL");
         }
 
-        // Recompute the fit using the same validation as a live CAL.
-        static Fit decode(String raw) {
-            if (raw == null || raw.length() > 256) return null;
+        // Validate the original duty/speed relationship, then fit applied volts vs RPM.
+        private static Fit decode(String raw) {
+            if (raw.length() > 256) return null;
             String[] fields = raw.split(",", -1);
-            int n = Calibration.DUTY.length;
-            if (fields.length != 2 * n) return null;
-            double[] rpm = new double[n], volts = new double[n];
+            if (fields.length != 2 * DUTY.length) return null;
+            double[] rpm = new double[DUTY.length];
+            double xx = 0, xy = 0, xv = 0, totalV = 0;
             try {
-                for (int i = 0; i < n; i++) {
-                    rpm[i] = Double.parseDouble(fields[2 * i]);
-                    volts[i] = Double.parseDouble(fields[2 * i + 1]);
+                for (int j = 0; j < DUTY.length; j++) {
+                    double r = Double.parseDouble(fields[2 * j]);
+                    double v = Double.parseDouble(fields[2 * j + 1]);
+                    if (!(r > 500 && r < MAX_CAL_RPM) || !Battery.valid(v)
+                            || (j > 0 && r <= rpm[j - 1] + 50)) return null;
+                    rpm[j] = r;
+                    xx += r * r;
+                    xy += r * DUTY[j];
+                    xv += r * DUTY[j] * v;
+                    totalV += v;
                 }
             } catch (NumberFormatException error) {
                 return null;
             }
-            return Fit.estimate(rpm, volts);
-        }
-
-        // Called once, with motor power already zero. An incomplete or failed
-        // calibration must never overwrite the previous good measurements.
-        boolean save(Calibration cal) {
-            if (prefs == null || cal.active || cal.result == null
-                    || cal.stage != Calibration.DUTY.length) return false;
-            StringBuilder data = new StringBuilder();
-            for (int i = 0; i < cal.stage; i++) {
-                if (i > 0) data.append(',');
-                data.append(cal.rpm[i]).append(',').append(cal.volts[i]);
-            }
-            String raw = data.toString();
-            if (decode(raw) == null) return false;
-            try {
-                return prefs.edit().putString(KEY, raw).commit();
-            } catch (RuntimeException error) {
-                return false;
-            }
-        }
-    }
-
-    static final class Fit {
-        final double hubF, voltsPerRpm, referenceVolts;
-        Fit(double hubF, double voltsPerRpm, double referenceVolts) {
-            this.hubF = hubF;
-            this.voltsPerRpm = voltsPerRpm;
-            this.referenceVolts = referenceVolts;
-        }
-
-        // Least-squares slope through the origin over the three measured speeds.
-        // C models duty vs ticks/s. D models applied volts vs RPM, independent of battery.
-        static Fit estimate(double[] rpm, double[] voltage) {
-            double xx = 0, xy = 0, xv = 0, totalV = 0;
-            for (int j = 0; j < Calibration.DUTY.length; j++) {
-                double r = rpm[j];
-                double v = voltage[j];
-                if (!(r > 500 && r < Calibration.MAX_CAL_RPM) || !Battery.valid(v)
-                        || (j > 0 && r <= rpm[j - 1] + 50)) return null;
-                xx += r * r;
-                xy += r * Calibration.DUTY[j];
-                xv += r * Calibration.DUTY[j] * v;
-                totalV += v;
-            }
             double slope = xy / xx;
-            double f = slope * 32767.0 * 60.0 / OUTTAKE_TICKS_PER_REV;
-            if (f < TRIAL_F * 0.70 || f > TRIAL_F * 1.40) return null;
-            for (int j = 0; j < Calibration.DUTY.length; j++) {
-                if (Math.abs(slope * rpm[j] - Calibration.DUTY[j]) > 0.035) return null;
+            if (slope < 0.70 / OUTTAKE_RATED_RPM || slope > 1.40 / OUTTAKE_RATED_RPM) return null;
+            for (int j = 0; j < DUTY.length; j++) {
+                if (Math.abs(slope * rpm[j] - DUTY[j]) > 0.035) return null;
             }
-            return new Fit(f, xv / xx, totalV / Calibration.DUTY.length);
+            return new Fit(xv / xx, totalV / DUTY.length, "Saved CAL");
         }
     }
 
@@ -331,93 +229,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
-    // No-load characterization. Only explicit RT starts the sequence, never INIT.
-    // The weighted flywheel takes several seconds to settle at each duty, so a point is
-    // accepted only after two consecutive 0.5 s averages agree within MAX_DRIFT_RPM.
-    static final class Calibration {
-        static final double[] DUTY = {0.40, 0.46, 0.52};
-        static final double MAX_CAL_RPM = 3250, MAX_SPREAD_RPM = 130;
-        static final double SETTLE_S = 3.0, HALF_S = 0.5, MAX_DRIFT_RPM = 15, TIMEOUT_S = 12.0;
-        final double[] rpm = new double[DUTY.length], volts = new double[DUTY.length];
-        int stage;
-        double since, halfStart, sumA, voltsA, sumB, voltsB;
-        int countA, countB;
-        double lowA, highA, lowB, highB, previousSample;
-        boolean haveA, active;
-        String status = "Release RT, then tap RT to start";
-        Fit result;
-
-        void begin(double now) {
-            stage = 0;
-            result = null;
-            active = true;
-            status = "Running. RT cancels";
-            since = now;
-            resetWindow();
-        }
-
-        private void resetWindow() {
-            halfStart = -1;
-            lowA = lowB = Double.POSITIVE_INFINITY;
-            highA = highB = Double.NEGATIVE_INFINITY;
-            sumA = voltsA = sumB = voltsB = 0;
-            countA = countB = 0;
-            haveA = false;
-        }
-
-        double stop(String message) {
-            status = message;
-            active = false;
-            return 0;
-        }
-
-        double step(double now, double speed, double voltage) {
-            if (!active) return 0;
-            if (!Battery.valid(voltage)) return stop("Check battery voltage sensor");
-            if (!(speed >= 0 && speed < MAX_CAL_RPM)) return stop("Check speed / encoder direction");
-            if (now - since > 0.65 && speed < 300) return stop("Check motor / encoder");
-            if (now - since > TIMEOUT_S) return stop("Speed did not settle");
-            if (now - since < SETTLE_S) return DUTY[stage];
-            if (now - previousSample > 0.15) resetWindow();
-            previousSample = now;
-            if (halfStart < 0) halfStart = now;
-            lowB = Math.min(lowB, speed);
-            highB = Math.max(highB, speed);
-            sumB += speed;
-            voltsB += voltage;
-            countB++;
-            if (now - halfStart < HALF_S || countB < 5) return DUTY[stage];
-            // Check both mean drift and the full range over the combined second.
-            if (haveA && Math.abs(sumB / countB - sumA / countA) <= MAX_DRIFT_RPM
-                    && Math.max(highA, highB) - Math.min(lowA, lowB) <= MAX_SPREAD_RPM) {
-                rpm[stage] = (sumA + sumB) / (countA + countB);
-                volts[stage] = (voltsA + voltsB) / (countA + countB);
-                stage++;
-                if (stage == DUTY.length) {
-                    result = Fit.estimate(rpm, volts);
-                    return stop(result == null ? "Invalid fit. Check readings" : "CAL complete");
-                }
-                since = now;
-                resetWindow();
-                return DUTY[stage];
-            }
-            // Still drifting: slide the window forward by one half.
-            sumA = sumB;
-            voltsA = voltsB;
-            countA = countB;
-            lowA = lowB;
-            highA = highB;
-            lowB = Double.POSITIVE_INFINITY;
-            highB = Double.NEGATIVE_INFINITY;
-            haveA = true;
-            sumB = voltsB = 0;
-            countB = 0;
-            halfStart = now;
-            return DUTY[stage];
-        }
-    }
-
-    // D runs one controller in volts. It never sends setVelocity to the hub.
+    // Profile D measures encoder speed and commands motor power in the Java loop.
     static final class VoltageLoop {
         static final double KI = 0.0010;    // volts / (RPM second)
         static final double I_ZONE = 125, I_LIMIT = 0.30, OVERSPEED_S = 0.30;
@@ -504,7 +316,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
     }
 
     // Monitor motion independently of the motor command. Require 150 ms near rest
-    // before unlocking the intake. The LED does not certify a complete physical stop.
+    // for the stop timer and LED. This does not certify a complete physical stop.
     static final class CoastMonitor {
         private double quietSince = -1, lastSample = -1;
         private boolean moving;
@@ -523,75 +335,42 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
-    static final class WheelProfile {
-        private PIDFCoefficients original;
-        private boolean rawMode;
+    // PLAY only. LT and RT latch independently, even during spin-up and braking.
+    static final class TriggerControls {
+        boolean intakeOn, outtakeOn;
+        private boolean lastLeft, lastRight;
+        private double stopStarted = -1;
+        double stopSeconds = -1;
 
-        // One instance per PLAY. CAL and D measure velocity but command raw power.
-        PIDFCoefficients start(DcMotorEx motor, Profile profile, Fit fit) {
-            motor.setPower(0.0);
-            if (!profile.usesHub()) {
-                rawMode = true;
-                motor.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
-                return null;
-            }
-            // Save the pre-PLAY state for STOP. A PIDF snapshot of (0,0,0,0)
-            // can be restored at zero power. It is never used to run the wheel.
-            PIDFCoefficients saved = motor.getPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER);
-            if (saved == null || saved.algorithm == null
-                    || saved.algorithm == MotorControlAlgorithm.Unknown
-                    || !finite(saved.p) || !finite(saved.i) || !finite(saved.d) || !finite(saved.f)) {
-                throw new IllegalStateException("Invalid original velocity gains: " + saved);
-            }
-            original = saved;
-            // PLAY remains blocked unless the selected gains read back correctly.
-            return apply(motor, profile, fit);
+        TriggerControls(boolean left, boolean right) {
+            lastLeft = left;
+            lastRight = right;
         }
 
-        private static boolean finite(double value) {
-            return !Double.isNaN(value) && !Double.isInfinite(value);
-        }
-
-        // Called after stopEverything(), including when gain verification failed.
-        void restore(DcMotorEx motor) {
-            if (rawMode) motor.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
-            if (original != null) {
-                motor.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER, original);
+        void update(boolean left, boolean right, DcMotor motor, double now, boolean moving) {
+            if (left && !lastLeft) intakeOn = !intakeOn;
+            if (right && !lastRight) {
+                outtakeOn = !outtakeOn;
+                if (outtakeOn) {
+                    // Preserve zero-duty behavior during normal flywheel regulation.
+                    motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.FLOAT);
+                    stopStarted = -1;
+                } else {
+                    motor.setPower(0.0);
+                    motor.setZeroPowerBehavior(DcMotor.ZeroPowerBehavior.BRAKE);
+                    stopStarted = moving ? now : -1;
+                    stopSeconds = -1;
+                }
+            }
+            lastLeft = left;
+            lastRight = right;
+            if (stopStarted >= 0 && !moving) {
+                stopSeconds = now - stopStarted;
+                stopStarted = -1;
             }
         }
 
-        @SuppressWarnings("deprecation")
-        static PIDFCoefficients gains(Profile profile, Fit fit) {
-            if (profile == Profile.LEGACY) {
-                return new PIDFCoefficients(10.0, 3.0, 0.0, 0.0, MotorControlAlgorithm.LegacyPID);
-            }
-            if (!profile.usesHub() || (profile.needsFit() && fit == null)) {
-                throw new IllegalArgumentException("Select a calibrated hub profile");
-            }
-            return new PIDFCoefficients(TRIAL_P, profile == Profile.A ? TRIAL_I : 0.0,
-                    TRIAL_D, profile == Profile.C ? fit.hubF : TRIAL_F, MotorControlAlgorithm.PIDF);
-        }
-
-        static boolean matches(PIDFCoefficients expected, PIDFCoefficients actual) {
-            // Allow for the hub's fixed-point coefficient rounding.
-            return actual != null && expected.algorithm == actual.algorithm
-                    && Math.abs(expected.p - actual.p) < 0.001
-                    && Math.abs(expected.i - actual.i) < 0.001
-                    && Math.abs(expected.d - actual.d) < 0.001
-                    && Math.abs(expected.f - actual.f) < 0.001;
-        }
-
-        static PIDFCoefficients apply(DcMotorEx motor, Profile profile, Fit fit) {
-            PIDFCoefficients wanted = gains(profile, fit);
-            motor.setPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER, wanted);
-            PIDFCoefficients readback =
-                    motor.getPIDFCoefficients(DcMotor.RunMode.RUN_USING_ENCODER);
-            if (!matches(wanted, readback)) {
-                throw new IllegalStateException("Flywheel gains did not verify. Requested "
-                        + wanted + ", received " + readback);
-            }
-            return readback;
-        }
+        boolean braking() { return stopStarted >= 0; }
     }
 
     // Change this in software if the shooting direction
@@ -613,14 +392,13 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
     static final class TransferPower {
         static final int MIN_PERCENT = 10;
-        static final int MAX_PERCENT = 18;
-        private int percent = MIN_PERCENT;
+        static final int MAX_PERCENT = 100;
+        private int percent = 70;
         private boolean armed;
 
         int percent() { return percent; }
 
-        // LEFT/RIGHT select the flywheel profile during INIT. Require a neutral
-        // D-pad in PLAY before the first adjustment and between subsequent taps.
+        // Require a neutral D-pad in PLAY before the first tap and between adjustments.
         void update(boolean left, boolean right, boolean vertical) {
             if (!left && !right && !vertical) {
                 armed = true;
@@ -639,26 +417,104 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         }
     }
 
+    static final class PusherPower {
+        static final int MIN_PERCENT = 10;
+        static final int MAX_PERCENT = 100;
+        static final int STEP = 5;
+        private int percent = MAX_PERCENT;
+        private boolean armed;
+
+        int percent() { return percent; }
+
+        // A/B select telemetry in INIT. Require both released in PLAY before each tap.
+        void update(boolean decrease, boolean increase) {
+            if (!decrease && !increase) {
+                armed = true;
+                return;
+            }
+            if (armed && decrease != increase) {
+                int next = percent + (increase ? STEP : -STEP);
+                percent = Math.max(MIN_PERCENT, Math.min(MAX_PERCENT, next));
+            }
+            armed = false;
+        }
+
+        // Negative is normal feed on this robot. FORWARD flips the pusher relative
+        // to its previous REVERSE setup. Keep the shared stop and gentle X jog.
+        double apply(CRServo transfer, CRServo pusher, double transferCommand) {
+            double pusherCommand = transferCommand < 0 ? -percent / 100.0 : transferCommand;
+            transfer.setPower(transferCommand);
+            pusher.setPower(pusherCommand);
+            return pusherCommand;
+        }
+    }
+
+    // goBILDA positional servo. Angles are measured in the reversed direction.
+    static final class GateControl {
+        static final int TRAVEL_DEG = 300;
+        static final int STEP_DEG = 10;
+        static final int CLOSED_DEG = 90;
+        static final int OPEN_DEG = 170;
+        private final Servo servo;
+        private int degrees = -1;
+        private boolean feeding;
+        private boolean armed;
+
+        GateControl(Servo servo) {
+            this.servo = servo;
+            if (!(servo instanceof PwmControl)) {
+                throw new IllegalStateException("Gate requires a PWM-capable servo controller");
+            }
+            ((PwmControl) servo).setPwmRange(new PwmControl.PwmRange(500, 2500));
+            servo.setDirection(Servo.Direction.REVERSE);
+            close();
+        }
+
+        private void moveTo(int target) {
+            if (target == degrees) return;
+            servo.setPosition((double) target / TRAVEL_DEG);
+            degrees = target;
+        }
+
+        void close() {
+            feeding = false;
+            moveTo(CLOSED_DEG);
+        }
+
+        // A test adjustment lasts until the next feed transition. Reverse and faults override it.
+        void update(boolean running, boolean forceClosed, boolean right, boolean left) {
+            if (forceClosed) {
+                close();
+            } else if (running != feeding) {
+                feeding = running;
+                moveTo(running ? OPEN_DEG : CLOSED_DEG);
+            } else if (armed && right != left) {
+                // REVERSE makes a smaller angle turn the shaft to the right.
+                int next = degrees + (right ? -STEP_DEG : STEP_DEG);
+                moveTo(Math.max(0, Math.min(TRAVEL_DEG, next)));
+            }
+            armed = !right && !left;
+        }
+
+        String state() {
+            if (degrees == CLOSED_DEG) return "CLOSED";
+            if (degrees == OPEN_DEG) return "OPEN";
+            return "MANUAL";
+        }
+    }
+
     static final class FeedInterlock {
         private double lastCommandedRPM;
         private boolean running;
         private boolean ready;
-        private final double startBand;
-        private double toleranceRPM;
-
-        FeedInterlock() { this(FEED_START_TOLERANCE_RPM); }
-
-        FeedInterlock(double startBand) {
-            this.startBand = startBand;
-            toleranceRPM = startBand;
-        }
+        private double toleranceRPM = FEED_START_TOLERANCE_RPM;
 
         boolean update(boolean requested, boolean reversing,
                        double commandedRPM, double measuredRPM) {
             boolean continuing = running && requested && !reversing
                     && commandedRPM == lastCommandedRPM;
             toleranceRPM = continuing ? FEED_RUN_TOLERANCE_RPM
-                    : startBand;
+                    : FEED_START_TOLERANCE_RPM;
 
             // Reject stopped and reverse rotation even at very low setpoints.
             ready = commandedRPM > 0.0 && measuredRPM > 0.0
@@ -778,7 +634,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         final double[] seconds = new double[4];
         // Time of each detected shot dip, measured from the LB request.
         final double[] shotAt = new double[4];
-        private double requestStart, firstFeed = -1;
+        private double requestStart, firstFeed = -1, lastShot;
         private int confirmed;
         private final boolean[] recovered = new boolean[4];
         double latest, deepest;
@@ -846,7 +702,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 minimum = Math.min(minimum, rpm);
                 if (now - candidate >= CONFIRM_S) {
                     since = candidate;
-                    if (confirmed < shotAt.length) shotAt[confirmed] = candidate - requestStart;
+                    lastShot = candidate - requestStart;
+                    if (confirmed < shotAt.length) shotAt[confirmed] = lastShot;
                     confirmed++;
                     pending = true;
                     disarm();
@@ -868,8 +725,6 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // Shots seen so far, including one still recovering.
         int shots() { return confirmed; }
 
-        boolean stopDue() { return AUTO_STOP_SHOTS > 0 && confirmed >= AUTO_STOP_SHOTS; }
-
         double feedToFourth() {
             if (firstFeed < 0 || confirmed < 4) return -1;
             return shotAt[3] - (firstFeed - requestStart);
@@ -881,8 +736,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
         // First to last detected shot, or -1 with fewer than two.
         double volley() {
-            int n = Math.min(shots(), shotAt.length);
-            return n >= 2 ? shotAt[n - 1] - shotAt[0] : -1;
+            return shots() >= 2 ? lastShot - shotAt[0] : -1;
         }
 
         String reading(int i) {
@@ -917,7 +771,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                     formatSeconds(spin.crossing), formatSeconds(spin.stable),
                     spin.frozen ? "frozen" : "live");
         }
-        telemetry.addData("Dip onsets from LB (s)", "%s / %s / %s / %s",
+        telemetry.addData("Dip onsets 1-4 from LB (s)", "%s / %s / %s / %s",
                 dips.shotTime(0), dips.shotTime(1), dips.shotTime(2), dips.shotTime(3));
         telemetry.addData("Dips / first-to-last (s)", "%d / %s", dips.shots(), formatSeconds(dips.volley()));
         telemetry.addData("First feed to dip 4 (s)", "%s%s", formatSeconds(dips.feedToFourth()),
@@ -929,74 +783,22 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 dips.deepest, dips.pending ? "recovering" : dips.interrupted ? "interrupted" : "");
     }
 
-    private void runCalibration(Battery battery, List<LynxModule> hubs, CoastMonitor coast,
-                                CalibrationStore store) {
-        boolean saveAttempted = false;
-        Calibration cal = new Calibration();
-        boolean armed = false;
-        String note = "";
-        while (opModeIsActive()) {
-            for (LynxModule hub : hubs) hub.clearBulkCache();
-            double now = getRuntime();
-            battery.sample(now);
-            double rpm = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
-            boolean moving = coast.update(now, rpm);
-            boolean rt = gamepad1.right_trigger > 0.5;
-            if (!rt) armed = true;
-            if (rt && armed && cal.result == null) {
-                armed = false;
-                note = "";
-                if (cal.active) cal.stop("Cancelled. Wait for stop before retry");
-                else if (moving) note = "Wait for the wheel to stop";
-                else if (!Battery.valid(battery.volts)) note = "Check voltage sensor";
-                else cal.begin(now);
-            }
-            double power = cal.step(now, rpm, battery.volts);
-            if (isStopRequested()) break;
-            outtake.setPower(power);
-            outtakeLED.setPosition(power > 0 || moving ? LED_RED : LED_OFF);
-            if (power == 0 && moving) telemetry.addLine("COASTING - wait for stop");
-            if (cal.result != null && !saveAttempted) {
-                saveAttempted = true;
-                note = store.save(cal)
-                        ? "Saved across restarts. STOP, then INIT for C or D"
-                        : "CAL valid but storage failed. Check source at next INIT.";
-            }
-            telemetry.addLine("CAL ONLY - keep empty. Drive, intake and transfer disabled.");
-            telemetry.addData("Calibration", note.isEmpty() ? cal.status : note);
-            telemetry.addData("Duty / RPM / voltage", "%.0f%% / %.0f / %.2f V",
-                    power * 100, rpm, battery.volts);
-            for (int j = 0; j < cal.stage; j++) {
-                telemetry.addData("Point " + (j + 1), "%.0f%%   %.0f RPM at %.2f V",
-                        Calibration.DUTY[j] * 100, cal.rpm[j], cal.volts[j]);
-            }
-            if (cal.result != null) showFit(cal.result);
-            telemetry.update();
-            idle();
-        }
-    }
-
     private void showFit(Fit fit) {
-        telemetry.addData("Cal F / mV per RPM / battery", "%.3f / %.3f / %.2f V",
-                fit.hubF, fit.voltsPerRpm * 1000, fit.referenceVolts);
+        telemetry.addData("Calibration source", fit.source);
+        telemetry.addData("Cal mV per RPM / reference battery", "%.3f / %.2f V",
+                fit.voltsPerRpm * 1000, fit.referenceVolts);
     }
 
     private final TransferTiming timing = new TransferTiming();
-
-    private boolean intakeOn = false;
 
     // This records the driver's transfer request.
     // Forward transfer also requires the flywheel interlock to be ready.
     private boolean transferOn = false;
 
-    private boolean outtakeOn = false;
-
     // Previous inputs for one action per press
     private boolean lastX = false;
     private double reverseUntil = 0.0;
-    private boolean lastLeftTrigger = false;
     private boolean lastLeftBumper = false;
-    private boolean lastRightTrigger = false;
     private boolean lastDpadUp = false;
     private boolean lastDpadDown = false;
 
@@ -1016,6 +818,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         outtake = hardwareMap.get(DcMotorEx.class, "outtake");
 
         transfer = hardwareMap.get(CRServo.class, "transfer");
+        pusher = hardwareMap.get(CRServo.class, "pusher");
+        gate = new GateControl(hardwareMap.get(Servo.class, "gate"));
         leftIntakeServo = hardwareMap.get(CRServo.class, "leftIntakeServo");
         rightIntakeServo = hardwareMap.get(CRServo.class, "rightIntakeServo");
         // PWM-controlled goBILDA RGB indicators, configured as Servo.
@@ -1065,6 +869,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // Initialize the AXON transfer servo with its full PWM range.
         // Keep the original software directions.
         configureAxonServo(transfer, TRANSFER_DIRECTION);
+        // Use the pusher's configured PWM range.
+        pusher.setDirection(PUSHER_DIRECTION);
+        pusher.setPower(0.0);
         // Match the opposing intake servo directions from the original robot.
         configureAxonServo(leftIntakeServo, DcMotorSimple.Direction.FORWARD);
         configureAxonServo(rightIntakeServo, DcMotorSimple.Direction.REVERSE);
@@ -1092,8 +899,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         intake.setZeroPowerBehavior(
                 DcMotor.ZeroPowerBehavior.BRAKE);
 
-        // FLOAT: let the steel-plate flywheel coast down instead of braking its stored
-        // energy through the 1:1 motor, shaft and hub on every outtake OFF.
+        // Keep FLOAT for INIT and normal control. RT OFF selects BRAKE.
         outtake.setZeroPowerBehavior(
                 DcMotor.ZeroPowerBehavior.FLOAT);
 
@@ -1108,7 +914,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         rightRear.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
         intake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
 
-        // Restore closed-loop outtake velocity control.
+        // Keep the hub in its standard mode until PLAY.
         outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
 
         // Stop all mechanisms and turn OFF all LEDs.
@@ -1125,62 +931,43 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         // INITIAL TELEMETRY
         // ------------------------------------------
 
-        final CalibrationStore store = CalibrationStore.open(hardwareMap.appContext);
-        InitMenu menu = new InitMenu();
+        final Fit fit = Fit.load(hardwareMap.appContext);
+        boolean diagnostics = true;
         Tuning tuning = new Tuning();
         CoastMonitor coast = new CoastMonitor();
         TransferPower transferPower = new TransferPower();
         Battery battery = new Battery(hardwareMap.getAll(VoltageSensor.class));
         while (opModeInInit()) {
-            menu.update(gamepad1.dpad_left, gamepad1.dpad_right, gamepad1.right_bumper,
-                    gamepad1.x, gamepad1.a, gamepad1.b);
-            tuning.update(menu.choice, gamepad1.dpad_up, gamepad1.dpad_down,
+            if (gamepad1.a) diagnostics = true;
+            else if (gamepad1.b) diagnostics = false;
+            tuning.update(gamepad1.dpad_up, gamepad1.dpad_down,
                     gamepad1.dpad_left || gamepad1.dpad_right, gamepad1.left_bumper);
             for (LynxModule hub : hubs) hub.clearBulkCache();
             double initRpm = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
             boolean moving = coast.update(getRuntime(), initRpm);
             outtakeLED.setPosition(moving ? LED_RED : LED_OFF);
             if (moving) telemetry.addData("COASTING", "%.0f RPM", initRpm);
-            showInitTelemetry(menu.choice, menu.full, store, tuning);
+            showInitTelemetry(diagnostics, fit, tuning);
             sleep(50);
         }
         if (isStopRequested()) return;
-        final Profile profile = menu.choice;
-        final boolean diagnostics = menu.full;
-        final Fit fit = store.forProfile(profile);
-        if (profile.needsFit() && fit == null) {
-            // Never silently substitute a different control profile at PLAY.
-            while (opModeIsActive()) {
-                for (LynxModule hub : hubs) hub.clearBulkCache();
-                double measured = outtake.getVelocity() * 60.0 / OUTTAKE_TICKS_PER_REV;
-                boolean rotating = coast.update(getRuntime(), measured);
-                outtakeLED.setPosition(rotating ? LED_RED : LED_OFF);
-                if (rotating) telemetry.addData("COASTING", "%.0f RPM", measured);
-                telemetry.addLine("No calibration. Motors disabled. STOP and INIT, then X for CAL.");
-                telemetry.addLine("For a normal run without calibration select A or B with RB.");
-                telemetry.update();
-                sleep(50);
-            }
-            return;
-        }
         // No INIT tuning input can change the RPM, feed request or jog at PLAY.
-        lastRightTrigger = gamepad1.right_trigger > 0.5;
-        lastLeftTrigger = gamepad1.left_trigger > 0.5;
+        final TriggerControls triggers = new TriggerControls(
+                gamepad1.left_trigger > 0.5, gamepad1.right_trigger > 0.5);
         lastDpadUp = gamepad1.dpad_up;
         lastDpadDown = gamepad1.dpad_down;
         lastLeftBumper = gamepad1.left_bumper;
         lastX = gamepad1.x;
 
-        WheelProfile wheel = new WheelProfile();
         try {
             if (isStopRequested()) return;
-            final PIDFCoefficients active;
             try {
-                active = wheel.start(outtake, profile, fit);
+                outtake.setPower(0.0);
+                outtake.setMode(DcMotor.RunMode.RUN_WITHOUT_ENCODER);
             } catch (RuntimeException error) {
                 stopEverything();
                 while (opModeIsActive()) {
-                    telemetry.addData("BLOCKED", profile.label);
+                    telemetry.addLine("BLOCKED - Profile D");
                     telemetry.addLine("Outtake setup failed. Motors disabled. Press STOP.");
                     telemetry.addData("Details", error.toString());
                     telemetry.update();
@@ -1188,18 +975,13 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 }
                 return;
             }
-            if (profile == Profile.CAL) {
-                runCalibration(battery, hubs, coast, store);
-                return;
-            }
             final VoltageLoop controller = new VoltageLoop(tuning);
-            final FeedInterlock feedInterlock = new FeedInterlock(profile.startBand);
+            final FeedInterlock feedInterlock = new FeedInterlock();
             final SpinStats spin = new SpinStats();
             final DipStats dips = new DipStats();
             final LoopStats loop = new LoopStats();
             double nextTelemetry = 0;
             boolean faultLatched = false;
-            boolean autoStopped = false;
             while (opModeIsActive()) {
 
                 double loopStart = getRuntime();
@@ -1264,6 +1046,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                         gamepad1.dpad_down;
 
                 transferPower.update(gamepad1.dpad_left, gamepad1.dpad_right, dpadUp || dpadDown);
+                pusherPower.update(gamepad1.a, gamepad1.b);
 
                 // ==================================
                 // TOGGLE MECHANISMS
@@ -1275,18 +1058,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 double sampleTime = getRuntime();
                 boolean moving = coast.update(sampleTime, signedActualRPM);
 
-                // Process outtake first so it always has priority.
-                if (rightTrigger && !lastRightTrigger) {
-                    outtakeOn = !outtakeOn;
-                }
-
-                // A press during coast-down is ignored. Require a fresh LT press at rest.
-                boolean intakeLocked = outtakeOn || moving;
-                if (intakeLocked) {
-                    intakeOn = false;
-                } else if (leftTrigger && !lastLeftTrigger) {
-                    intakeOn = !intakeOn;
-                }
+                triggers.update(leftTrigger, rightTrigger, outtake, sampleTime, moving);
+                boolean intakeOn = triggers.intakeOn;
+                boolean outtakeOn = triggers.outtakeOn;
 
                 // Transfer toggle is handled below, after
                 // checking the outtake state and target RPM.
@@ -1345,9 +1119,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 // Remember inputs for the next loop.
                 // This must happen after checking all toggles.
-                lastLeftTrigger = leftTrigger;
                 lastLeftBumper = leftBumper;
-                lastRightTrigger = rightTrigger;
                 lastDpadUp = dpadUp;
                 lastDpadDown = dpadDown;
 
@@ -1358,7 +1130,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 intake.setPower(
                         intakeOn ? INTAKE_POWER : 0.0);
 
-                // Both intake servos follow the interlocked intake state.
+                // Both intake servos follow the LT toggle.
                 leftIntakeServo.setPower(
                         intakeOn ? INTAKE_SERVO_POWER : 0.0);
                 rightIntakeServo.setPower(
@@ -1372,26 +1144,19 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                                 * OUTTAKE_TICKS_PER_REV
                                 / 60.0;
 
-                if (profile.usesHub()) {
-                    if (commandedRPM > 0.0) outtake.setVelocity(requestedTicksPerSecond);
-                    else outtake.setPower(0.0);
-                }
-
-                if (profile == Profile.D) {
-                    // A fault requires RT OFF. Changing the setpoint to zero cannot clear it.
-                    double power = controller.fault != null && outtakeOn ? 0.0
-                            : controller.update(sampleTime, commandedRPM,
-                            signedActualRPM, battery.volts, fit);
-                    if (isStopRequested()) break;
-                    outtake.setPower(power);
-                    faultLatched = controller.fault != null;
-                    if (faultLatched) {
-                        reverseUntil = 0;
-                        transferReversing = false;
-                        transferOn = false;
-                        commandedRPM = 0;
-                        requestedTicksPerSecond = 0;
-                    }
+                // A fault requires RT OFF. Changing the setpoint to zero cannot clear it.
+                double power = controller.fault != null && outtakeOn ? 0.0
+                        : controller.update(sampleTime, commandedRPM,
+                        signedActualRPM, battery.volts, fit);
+                if (isStopRequested()) break;
+                outtake.setPower(power);
+                faultLatched = controller.fault != null;
+                if (faultLatched) {
+                    reverseUntil = 0;
+                    transferReversing = false;
+                    transferOn = false;
+                    commandedRPM = 0;
+                    requestedTicksPerSecond = 0;
                 }
 
                 double actualRPM =
@@ -1406,18 +1171,10 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 boolean transferRunning = feedInterlock.update(
                         transferOn, transferReversing, commandedRPM, signedActualRPM);
-                spin.update(sampleTime, commandedRPM, signedActualRPM, profile.startBand, transferRunning);
+                spin.update(sampleTime, commandedRPM, signedActualRPM, FEED_START_TOLERANCE_RPM, transferRunning);
+                // Dips are diagnostic only. LB remains latched across any number of shots.
                 dips.update(sampleTime, commandedRPM, signedActualRPM, DipStats.RECOVERED_BAND_RPM,
                         transferOn, transferRunning, transferReversing);
-                // Stop only the transfer. An RPM dip is an estimate of a shot.
-                if (transferOn || transferReversing || commandedRPM <= 0 || !dips.stopDue()) {
-                    autoStopped = false;
-                }
-                if (transferOn && dips.stopDue()) {
-                    transferOn = false;
-                    transferRunning = false;
-                    autoStopped = true;
-                }
 
                 // Exactly one drivetrain owner per loop: manual or Pedro.
                 // Toggle only on Y release, independent of outtake and RPM.
@@ -1461,7 +1218,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
                 // Manual reverse still takes priority over forward feed.
                 double transferCommand = transferPower.command(transferRunning, transferReversing);
-                transfer.setPower(transferCommand);
+                gate.update(transferRunning, transferReversing || faultLatched, gamepad2.x, gamepad2.y);
+                double pusherCommand = pusherPower.apply(transfer, pusher, transferCommand);
 
                 timing.update(getRuntime(), transferOn, transferRunning,
                         signedActualRPM, signedRPMError);
@@ -1475,8 +1233,8 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                         intakeOn ? LED_BLUE : LED_OFF);
 
                 boolean outtakeRunning = commandedRPM > 0.0;
-                boolean coasting = !outtakeRunning && moving;
-                boolean red = outtakeRunning || coasting || faultLatched;
+                boolean slowing = !outtakeRunning && moving;
+                boolean red = outtakeRunning || slowing || faultLatched;
                 outtakeLED.setPosition(red ? LED_RED : LED_OFF);
 
                 // Transfer LED follows the transfer motor
@@ -1498,37 +1256,35 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                 }
                 nextTelemetry = sampleTime + 0.10;
                 if (faultLatched) telemetry.addData("Outtake fault (RT off to reset)", controller.fault);
-                telemetry.addData("Profile / battery", "%s | %.2f V", profile.label, battery.volts);
-                if (profile == Profile.D) {
-                    telemetry.addData("D Kp / boost cutoff", "%.4f / %d RPM below target",
-                            controller.kp, controller.boostCutoff);
-                }
+                telemetry.addData("Profile / battery", "D  Java voltage control | %.2f V", battery.volts);
+                telemetry.addData("D Kp / boost cutoff", "%.4f / %d RPM below target",
+                        controller.kp, controller.boostCutoff);
+                String wheelState = faultLatched ? "FAULT" : triggers.braking() ? "BRAKING"
+                        : slowing ? "COASTING" : outtakeRunning ? "ON" : "OFF";
                 // Short match telemetry: only what the driver needs.
                 telemetry.addData("Pedro Hold", holdActive ? "ACTIVE (ON)" : "MANUAL (OFF)");
                 telemetry.addData("Flywheel", "%.0f / %.0f RPM  %s",
                         actualRPM, targetRPM,
-                        coasting ? "COASTING" : faultLatched ? "FAULT" :
-                                                feedInterlock.ready ? "READY" : outtakeRunning ? "SPINNING UP" : "OFF");
-                telemetry.addData("Transfer",
-                        transferReversing ? "REVERSING" : autoStopped
-                                ? "AUTO STOP (" + dips.shots() + " RPM dips)"
-                                : transferRunning ? "RUNNING"
-                                  : transferOn ? "WAITING FOR SPEED" : "OFF");
-                telemetry.addData("Intake", intakeLocked ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                        outtakeRunning ? (feedInterlock.ready ? "READY" : "SPINNING UP") : wheelState);
+                telemetry.addData("Transfer + pusher",
+                        transferReversing ? "REVERSING" : transferRunning ? "RUNNING"
+                                : transferOn ? "WAITING FOR SPEED" : "OFF");
+                telemetry.addData("Intake", intakeOn ? "ON" : "OFF");
+                telemetry.addData("Gate target", "%s | %d deg | GP2 X right / Y left",
+                        gate.state(), gate.degrees);
 
                 telemetry.addData("Transfer power", "Set %d%% | command %+.2f | D-pad L/R",
                         transferPower.percent(), transferCommand);
+                telemetry.addData("Pusher power", "Set %d%% | command %+.2f | A -%d / B +%d",
+                        pusherPower.percent(), pusherCommand, PusherPower.STEP, PusherPower.STEP);
 
                 // FULL by default for paddle tests. Press B during INIT for short telemetry.
                 if (diagnostics) {
-                    if (profile.usesHub()) {
-                        telemetry.addData("Hub P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
-                                active.p, active.i, active.d, active.f);
-                    } else {
-                        telemetry.addData("Java FF / P / I / boost (V)", "%.2f / %.2f / %.2f / %.2f",
-                                controller.ff, controller.proportional, controller.integral, controller.boost);
-                        telemetry.addData("Outtake duty", "%.1f%%", 100 * controller.power);
-                    }
+                    telemetry.addData("Java FF / P / I / boost (V)", "%.2f / %.2f / %.2f / %.2f",
+                            controller.ff, controller.proportional, controller.integral, controller.boost);
+                    telemetry.addData("Outtake duty", "%.1f%%", 100 * controller.power);
+                    telemetry.addData("RT OFF to <=50 RPM for 150 ms (s)",
+                            triggers.braking() ? "BRAKING" : formatSeconds(triggers.stopSeconds));
                     showMeasurements(spin, dips, loop);
                     telemetry.addData("Feed command / initial wait", "%.3f s / %.3f s",
                             timing.run, timing.initial);
@@ -1540,11 +1296,11 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                             timing.maxRpm(), timing.elapsed());
 
                     telemetry.addData(
-                            "Intake", intakeLocked ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                            "Intake", intakeOn ? "ON" : "OFF");
                     telemetry.addData("Left Intake Servo",
-                            intakeLocked ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                            intakeOn ? "ON" : "OFF");
                     telemetry.addData("Right Intake Servo",
-                            intakeLocked ? "LOCKED OFF" : intakeOn ? "ON" : "OFF");
+                            intakeOn ? "ON" : "OFF");
 
                     telemetry.addData(
                             "Transfer",
@@ -1561,10 +1317,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                             transferOn ? "YES" : "NO"
                     );
 
-                    telemetry.addData(
-                            "Outtake",
-                            coasting ? "COASTING" : faultLatched ? "FAULT" : outtakeRunning ? "ON" : "OFF"
-                    );
+                    telemetry.addData("Outtake", wheelState);
 
                     telemetry.addLine("--- RGB INDICATOR LIGHTS ---");
 
@@ -1679,11 +1432,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
                             outtake.getMotorType().getMaxRPM()
                     );
 
-                    if (profile.usesHub()) telemetry.addData("Verified velocity PIDF", active);
-                    if (profile.needsFit()) {
-                        telemetry.addData("Calibration source", store.source);
-                        showFit(fit);
-                    }
+                    showFit(fit);
                 }
 
                 telemetry.update();
@@ -1692,59 +1441,41 @@ public class BioBuzzTeleOpA extends LinearOpMode {
 
         } finally {
             stopEverything();
-            wheel.restore(outtake);
+            outtake.setMode(DcMotor.RunMode.RUN_USING_ENCODER);
         }
     }
 
-    private void showInitTelemetry(Profile profile, boolean diagnostics, CalibrationStore store, Tuning tuning) {
-        Fit fit = store.forProfile(profile);
+    private void showInitTelemetry(boolean diagnostics, Fit fit, Tuning tuning) {
         telemetry.addLine("=== BIOBUZZ TELEOP A / INIT ===");
-        telemetry.addData("Selected for PLAY", profile.label);
-        telemetry.addLine("RB cycles A original / B no I / C fitted F / D Java");
-        telemetry.addLine("D-pad LEFT = Legacy, RIGHT = A. X = empty-wheel CAL");
+        telemetry.addLine("Profile D - Java voltage control");
         telemetry.addData("INIT telemetry (A full / B short)", diagnostics ? "FULL" : "SHORT");
-        if (profile == Profile.D) {
-            telemetry.addData("D Kp / boost cutoff", "%.4f / %d RPM below target",
-                    tuning.kp(), tuning.cutoff());
-            telemetry.addLine("D INIT: Up/Down = Kp +/-0.0005. Hold LB + Up/Down = cutoff +/-25 RPM.");
-        }
-        if (fit != null) {
-            telemetry.addData("Calibration source", store.source);
-            showFit(fit);
-        }
-        if (profile == Profile.CAL) {
-            telemetry.addLine("NO POLLEN. Drive, intake and transfer disabled.");
-            telemetry.addLine(String.format(java.util.Locale.US,
-                    "PLAY, release RT, then tap RT for %.0f%% / %.0f%% / %.0f%%.",
-                    Calibration.DUTY[0] * 100, Calibration.DUTY[1] * 100, Calibration.DUTY[2] * 100));
-            telemetry.addLine("RT cancels. Valid CAL persists across restarts. STOP then INIT after saving.");
-            telemetry.update();
-            return;
-        }
-        if (profile.needsFit() && fit == null) {
-            telemetry.addLine("BLOCKED - use X to calibrate first, or select A/B with RB.");
-        } else if (profile.usesHub()) {
-            PIDFCoefficients selected = WheelProfile.gains(profile, fit);
-            telemetry.addData("P / I / D / F", "%.2f / %.2f / %.2f / %.3f",
-                    selected.p, selected.i, selected.d, selected.f);
-        } else {
-            telemetry.addData("Java P / I / I limit", "%.4f / %.4f / %.2f V",
-                    tuning.kp(), VoltageLoop.KI, VoltageLoop.I_LIMIT);
-        }
+        telemetry.addData("D Kp / boost cutoff", "%.4f / %d RPM below target",
+                tuning.kp(), tuning.cutoff());
+        telemetry.addLine("D INIT: Up/Down = Kp +/-0.0005. Hold LB + Up/Down = cutoff +/-25 RPM.");
+        showFit(fit);
+        telemetry.addData("Java P / I / I limit", "%.4f / %.4f / %.2f V",
+                tuning.kp(), VoltageLoop.KI, VoltageLoop.I_LIMIT);
         telemetry.addData("PLAY transfer", "D-pad LEFT -1%% / RIGHT +1%% (%d-%d%%, starts at %d%%)",
                 TransferPower.MIN_PERCENT, TransferPower.MAX_PERCENT, TransferPower.MIN_PERCENT);
+        telemetry.addData("PLAY pusher", "A -%d%% / B +%d%% (%d-%d%%, starts at %d%%)",
+                PusherPower.STEP, PusherPower.STEP, PusherPower.MIN_PERCENT,
+                PusherPower.MAX_PERCENT, PusherPower.MAX_PERCENT);
         telemetry.addLine("AXON MAX MK2: CR mode, 500-2500 us PWM");
+        telemetry.addData("Gate", "CLOSED %d deg | OPEN %d deg during forward feed",
+                GateControl.CLOSED_DEG, GateControl.OPEN_DEG);
+        telemetry.addData("GP2 gate test", "X right / Y left by %d deg until feed starts or stops",
+                GateControl.STEP_DEG);
         telemetry.addLine("Left stick = Drive / Strafe");
         telemetry.addLine("Right stick X = Turn");
         telemetry.addLine("LT = Toggle intake motor and both intake servos");
-        telemetry.addLine("LB = Request / cancel transfer (auto-stops after " + AUTO_STOP_SHOTS + " RPM dips)");
-        telemetry.addLine("X = Reverse transfer approximately 90 degrees");
-        telemetry.addLine("RT = Toggle outtake");
-        telemetry.addLine("PLAY D-pad Up/Down = +/- 50 RPM");
-        telemetry.addLine("Transfer waits for flywheel target speed.");
+        telemetry.addLine("LB = Toggle transfer + pusher (no shot limit)");
+        telemetry.addLine("X = Reverse transfer and pusher briefly");
+        telemetry.addLine("RT = Toggle outtake (brakes when switched off)");
+        telemetry.addLine("PLAY D-pad Up/Down = +/- 25 RPM");
+        telemetry.addLine("Transfer and pusher wait for flywheel target speed.");
         telemetry.addLine("Outtake OFF clears transfer request.");
-        telemetry.addLine("Intake locked during outtake and coast-down.");
-        telemetry.addLine("RGB: intake BLUE, transfer GREEN, outtake/coasting/fault RED.");
+        telemetry.addLine("LT works independently during shooting and braking.");
+        telemetry.addLine("RGB: intake BLUE, transfer GREEN, outtake/motion/fault RED.");
 
         telemetry.addData(
                 "Starting target RPM", "%.0f", targetRPM);
@@ -1752,7 +1483,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         telemetry.addData(
                 "Start or resume / keep feeding",
                 "+/- %.0f / +/- %.0f RPM",
-                profile.startBand, FEED_RUN_TOLERANCE_RPM
+                FEED_START_TOLERANCE_RPM, FEED_RUN_TOLERANCE_RPM
         );
 
         telemetry.addData(
@@ -1838,8 +1569,9 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         intake.setPower(0.0);
         leftIntakeServo.setPower(0.0);
         rightIntakeServo.setPower(0.0);
-        transfer.setPower(0.0);
+        pusherPower.apply(transfer, pusher, 0.0);
         outtake.setPower(0.0);
+        gate.close();
 
         // Turn OFF all three RGB indicators at init and stop.
         intakeLED.setPosition(LED_OFF);
@@ -1849,9 +1581,7 @@ public class BioBuzzTeleOpA extends LinearOpMode {
         reverseUntil = 0.0;
         lastX = false;
         // Clear toggle states when stopping.
-        intakeOn = false;
         transferOn = false;
-        outtakeOn = false;
         holdActive = false;
         lastY = false;
     }
